@@ -1,0 +1,162 @@
+x-common-runtime: &common-runtime
+  restart: unless-stopped
+  init: true
+  env_file:
+    - .env
+  depends_on:
+    moli:
+      condition: service_healthy
+  networks:
+    - agent_net
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  deploy:
+    resources:
+      limits:
+        cpus: "${AGENT_CPUS:-2.0}"
+        memory: "${AGENT_MEMORY:-4G}"
+  # pids_limit: 512
+
+x-common-volumes: &common-volumes
+  - ./data/workspace:/workspace
+  - ./data/mise:/home/agent/.local/share/mise
+  - ./data/mise-cache:/home/agent/.cache/mise
+  - ./config/mise.toml:/home/agent/.config/mise/config.toml:ro
+  - ./data/state/gemini:/home/agent/.gemini
+  - ./data/state/claude:/home/agent/.claude
+  - ./data/state/codex:/home/agent/.codex
+  - ./data/state/goose:/home/agent/.config/goose
+  - ./data/state/pi:/home/agent/.pi
+  - ./data/state/agents:/home/agent/.agents
+
+services:
+  # 1. 底座镜像与默认交互式工作站
+  agent:
+    <<: *common-runtime
+    build:
+      context: .
+      dockerfile: Dockerfile.agent
+      args:
+        PUID: ${PUID:-1000}
+        PGID: ${PGID:-1000}
+        INSTALL_BUILD_TOOLS: ${INSTALL_BUILD_TOOLS:-false}
+        INSTALL_ANTIGRAVITY: ${INSTALL_ANTIGRAVITY:-true}
+        INSTALL_CLAUDE: ${INSTALL_CLAUDE:-false}
+        INSTALL_CODEX: ${INSTALL_CODEX:-false}
+        INSTALL_GOOSE: ${INSTALL_GOOSE:-false}
+        INSTALL_PI: ${INSTALL_PI:-false}
+    image: ${AGENT_IMAGE:-agent-workstation:local}
+    container_name: agent-workstation
+    hostname: ${CUSTOM_HOSTNAME:-agent-dev-node01}
+    environment:
+      CDP_URL: ${CDP_URL:-}
+    stdin_open: true
+    tty: true
+    volumes: *common-volumes
+    command: ["sleep", "infinity"]
+
+  # 2. 继承 agent 底座的 Multica 边缘运行时
+  multica-edge:
+    <<: *common-runtime
+    profiles: ["multica"]
+    build:
+      context: .
+      dockerfile: Dockerfile.multica
+      additional_contexts:
+        agent_base: "service:agent"
+    image: ${MULTICA_IMAGE:-agent-multica:local}
+    container_name: multica-edge-runtime
+    hostname: ${CUSTOM_HOSTNAME:-agent-dev-node01}-multica
+    environment:
+      CDP_URL: ${CDP_URL:-}
+      MULTICA_SERVER_URL: ${MULTICA_SERVER_URL:-https://api.multica.ai}
+      MULTICA_WORKSPACE_SLUG: ${MULTICA_WORKSPACE_SLUG:-}
+    volumes:
+      - ./data/workspace:/workspace
+      - ./data/mise:/home/agent/.local/share/mise
+      - ./data/mise-cache:/home/agent/.cache/mise
+      - ./config/mise.toml:/home/agent/.config/mise/config.toml:ro
+      - ./data/state/gemini:/home/agent/.gemini
+      - ./data/state/claude:/home/agent/.claude
+      - ./data/state/codex:/home/agent/.codex
+      - ./data/state/goose:/home/agent/.config/goose
+      - ./data/state/pi:/home/agent/.pi
+      - ./data/state/multica:/home/agent/.multica
+      - ./data/state/multica-workspaces:/home/agent/multica_workspaces_container
+      - ./data/state/agents:/home/agent/.agents
+
+  # 3. 继承 agent 底座的 Orca Remote Server
+  orca-server:
+    <<: *common-runtime
+    profiles: ["orca"]
+    build:
+      context: .
+      dockerfile: Dockerfile.orca
+      additional_contexts:
+        agent_base: "service:agent"
+    image: ${ORCA_IMAGE:-agent-orca:local}
+    container_name: orca-remote-server
+    hostname: ${CUSTOM_HOSTNAME:-agent-dev-node01}-orca
+    environment:
+      CDP_URL: ${CDP_URL:-}
+      ORCA_PORT: ${ORCA_PORT:-6768}
+      ORCA_PAIRING_ADDRESS: ${ORCA_PAIRING_ADDRESS:-127.0.0.1}
+      ORCA_MOBILE_PAIRING: ${ORCA_MOBILE_PAIRING:-false}
+    ports:
+      - "${ORCA_HOST_BIND:-127.0.0.1}:${ORCA_PORT:-6768}:${ORCA_PORT:-6768}"
+    volumes:
+      - ./data/workspace:/workspace
+      - ./data/mise:/home/agent/.local/share/mise
+      - ./data/mise-cache:/home/agent/.cache/mise
+      - ./config/mise.toml:/home/agent/.config/mise/config.toml:ro
+      - ./data/state/gemini:/home/agent/.gemini
+      - ./data/state/claude:/home/agent/.claude
+      - ./data/state/codex:/home/agent/.codex
+      - ./data/state/goose:/home/agent/.config/goose
+      - ./data/state/pi:/home/agent/.pi
+      - ./data/state/orca:/home/agent/.config/orca
+      - ./data/state/agents:/home/agent/.agents
+
+  # 4. 独立无头 CDP 浏览器服务（lexmount/moli）
+  moli:
+    build:
+      context: .
+      dockerfile: Dockerfile.moli
+    image: ${MOLI_IMAGE:-moli-browser:local}
+    container_name: moli-browser
+    restart: unless-stopped
+    init: true
+    command: ["serve", "--host", "172.28.0.10", "--port", "9222"]
+    networks:
+      agent_net:
+        ipv4_address: 172.28.0.10
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,noexec,nosuid
+    shm_size: "512m"
+    deploy:
+      resources:
+        limits:
+          cpus: "${MOLI_CPUS:-1.0}"
+          memory: "${MOLI_MEMORY:-1G}"
+    # pids_limit: 256
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://172.28.0.10:9222/json/version"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+# 必须与 services 顶格对齐，不能有前导空格
+networks:
+  agent_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24

@@ -1,0 +1,422 @@
+name: Build & Publish Agent Images
+
+on:
+  # 每两天 UTC 02:00 自动无缓存构建，刷新 Debian 13、mise 与各 CLI 版本
+  schedule:
+    - cron: "0 2 */2 * *"
+
+  # 手动触发：支持构建预设矩阵，或自定义勾选底座工具并按需派生 multica / orca 子镜像
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "构建模式（presets=构建 core/full 预设；custom=按下方勾选定制）"
+        type: choice
+        default: "presets"
+        options:
+          - presets
+          - custom
+      custom_tag:
+        description: "自定义镜像标签（仅 mode=custom 生效，子镜像将同步使用此标签）"
+        type: string
+        default: "custom"
+      force_no_cache:
+        description: "强制无缓存刷新底层依赖与 CLI"
+        type: boolean
+        default: true
+      build_moli:
+        description: "构建独立 moli 浏览器镜像"
+        type: boolean
+        default: true
+      build_multica:
+        description: "基于底座增量构建 multica 子镜像"
+        type: boolean
+        default: true
+      build_orca:
+        description: "基于底座增量构建 orca 子镜像"
+        type: boolean
+        default: true
+      install_build_tools:
+        description: "[custom] 安装 C/C++ 编译工具链 (build-essential)"
+        type: boolean
+        default: false
+      install_antigravity:
+        description: "[custom] 安装 Antigravity CLI (agy)"
+        type: boolean
+        default: true
+      install_claude:
+        description: "[custom] 安装 Claude Code CLI"
+        type: boolean
+        default: true
+      install_codex:
+        description: "[custom] 安装 OpenAI Codex CLI"
+        type: boolean
+        default: true
+      install_goose:
+        description: "[custom] 安装 Goose CLI"
+        type: boolean
+        default: true
+      install_pi:
+        description: "[custom] 安装 Pi Coding Agent（将内置私有 Node 24）"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: build-images-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  # ============================================================================
+  # Stage 1A: 独立无头 CDP 浏览器 (lexmount/moli)
+  # ============================================================================
+  build-moli:
+    if: github.event_name == 'schedule' || inputs.build_moli == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare image metadata
+        id: meta
+        env:
+          REPO_RAW: ${{ github.repository }}
+          RUN_NUM: ${{ github.run_number }}
+        run: |
+          REPO=$(echo "${REPO_RAW}" | tr '[:upper:]' '[:lower:]')
+          BUILD_DATE=$(date -u +%Y%m%d)
+          {
+            echo "tags<<EOF"
+            echo "${REGISTRY}/${REPO}/moli:latest"
+            echo "${REGISTRY}/${REPO}/moli:${BUILD_DATE}-${RUN_NUM}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push moli
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile.moli
+          platforms: linux/amd64,linux/arm64
+          push: true
+          pull: true
+          no-cache: ${{ github.event_name == 'schedule' || inputs.force_no_cache == true }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+  # ============================================================================
+  # Stage 1B: 底座镜像 - 预设矩阵 (agent:core & agent:full + latest)
+  # ============================================================================
+  build-agent-presets:
+    if: github.event_name == 'schedule' || inputs.mode == 'presets'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tag: core
+            is_latest: "false"
+            build_tools: "false"
+            antigravity: "true"
+            claude: "true"
+            codex: "true"
+            goose: "false"
+            pi: "false"
+          - tag: full
+            is_latest: "true"
+            build_tools: "false"
+            antigravity: "true"
+            claude: "true"
+            codex: "true"
+            goose: "true"
+            pi: "true"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare image metadata
+        id: meta
+        env:
+          REPO_RAW: ${{ github.repository }}
+          RUN_NUM: ${{ github.run_number }}
+          TAG: ${{ matrix.tag }}
+          IS_LATEST: ${{ matrix.is_latest }}
+        run: |
+          REPO=$(echo "${REPO_RAW}" | tr '[:upper:]' '[:lower:]')
+          BUILD_DATE=$(date -u +%Y%m%d)
+          {
+            echo "tags<<EOF"
+            echo "${REGISTRY}/${REPO}/agent:${TAG}"
+            echo "${REGISTRY}/${REPO}/agent:${TAG}-${BUILD_DATE}-${RUN_NUM}"
+            if [ "${IS_LATEST}" = "true" ]; then
+              echo "${REGISTRY}/${REPO}/agent:latest"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push agent (${{ matrix.tag }})
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile.agent
+          platforms: linux/amd64,linux/arm64
+          push: true
+          pull: true
+          no-cache: ${{ github.event_name == 'schedule' || inputs.force_no_cache == true }}
+          build-args: |
+            INSTALL_BUILD_TOOLS=${{ matrix.build_tools }}
+            INSTALL_ANTIGRAVITY=${{ matrix.antigravity }}
+            INSTALL_CLAUDE=${{ matrix.claude }}
+            INSTALL_CODEX=${{ matrix.codex }}
+            INSTALL_GOOSE=${{ matrix.goose }}
+            INSTALL_PI=${{ matrix.pi }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+  # ============================================================================
+  # Stage 1C: 底座镜像 - 手动定制构建 (agent:<custom_tag>)
+  # ============================================================================
+  build-agent-custom:
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'custom'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare image metadata
+        id: meta
+        env:
+          REPO_RAW: ${{ github.repository }}
+          RUN_NUM: ${{ github.run_number }}
+          CUSTOM_TAG: ${{ inputs.custom_tag }}
+        run: |
+          REPO=$(echo "${REPO_RAW}" | tr '[:upper:]' '[:lower:]')
+          BUILD_DATE=$(date -u +%Y%m%d)
+          TAG="${CUSTOM_TAG:-custom}"
+          {
+            echo "tags<<EOF"
+            echo "${REGISTRY}/${REPO}/agent:${TAG}"
+            echo "${REGISTRY}/${REPO}/agent:${TAG}-${BUILD_DATE}-${RUN_NUM}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push custom agent
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile.agent
+          platforms: linux/amd64,linux/arm64
+          push: true
+          pull: true
+          no-cache: ${{ inputs.force_no_cache }}
+          build-args: |
+            INSTALL_BUILD_TOOLS=${{ inputs.install_build_tools }}
+            INSTALL_ANTIGRAVITY=${{ inputs.install_antigravity }}
+            INSTALL_CLAUDE=${{ inputs.install_claude }}
+            INSTALL_CODEX=${{ inputs.install_codex }}
+            INSTALL_GOOSE=${{ inputs.install_goose }}
+            INSTALL_PI=${{ inputs.install_pi }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+  # ============================================================================
+  # Stage 2A: Multica 边缘运行时子镜像（继承 agent 底座）
+  # ============================================================================
+  build-multica:
+    needs: [build-agent-presets, build-agent-custom]
+    if: |
+      always() && !cancelled() &&
+      (github.event_name == 'schedule' || inputs.build_multica == true) &&
+      (
+        (needs.build-agent-presets.result == 'success' && needs.build-agent-custom.result == 'skipped') ||
+        (needs.build-agent-custom.result == 'success' && needs.build-agent-presets.result == 'skipped')
+      )
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve base image and target tags
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          MODE: ${{ inputs.mode }}
+          CUSTOM_TAG: ${{ inputs.custom_tag }}
+          REPO_RAW: ${{ github.repository }}
+          RUN_NUM: ${{ github.run_number }}
+        run: |
+          REPO=$(echo "${REPO_RAW}" | tr '[:upper:]' '[:lower:]')
+          BUILD_DATE=$(date -u +%Y%m%d)
+          if [ "${EVENT_NAME}" = "schedule" ] || [ "${MODE}" = "presets" ]; then
+            echo "base_image=${REGISTRY}/${REPO}/agent:full" >> "$GITHUB_OUTPUT"
+            {
+              echo "tags<<EOF"
+              echo "${REGISTRY}/${REPO}/multica:latest"
+              echo "${REGISTRY}/${REPO}/multica:${BUILD_DATE}-${RUN_NUM}"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          else
+            TAG="${CUSTOM_TAG:-custom}"
+            echo "base_image=${REGISTRY}/${REPO}/agent:${TAG}" >> "$GITHUB_OUTPUT"
+            {
+              echo "tags<<EOF"
+              echo "${REGISTRY}/${REPO}/multica:${TAG}"
+              echo "${REGISTRY}/${REPO}/multica:${TAG}-${BUILD_DATE}-${RUN_NUM}"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and push multica
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile.multica
+          platforms: linux/amd64,linux/arm64
+          push: true
+          pull: true
+          no-cache: ${{ github.event_name == 'schedule' || inputs.force_no_cache == true }}
+          build-args: |
+            BASE_IMAGE=${{ steps.meta.outputs.base_image }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+  # ============================================================================
+  # Stage 2B: Orca Remote Server 子镜像（继承 agent 底座）
+  # ============================================================================
+  build-orca:
+    needs: [build-agent-presets, build-agent-custom]
+    if: |
+      always() && !cancelled() &&
+      (github.event_name == 'schedule' || inputs.build_orca == true) &&
+      (
+        (needs.build-agent-presets.result == 'success' && needs.build-agent-custom.result == 'skipped') ||
+        (needs.build-agent-custom.result == 'success' && needs.build-agent-presets.result == 'skipped')
+      )
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve base image and target tags
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          MODE: ${{ inputs.mode }}
+          CUSTOM_TAG: ${{ inputs.custom_tag }}
+          REPO_RAW: ${{ github.repository }}
+          RUN_NUM: ${{ github.run_number }}
+        run: |
+          REPO=$(echo "${REPO_RAW}" | tr '[:upper:]' '[:lower:]')
+          BUILD_DATE=$(date -u +%Y%m%d)
+          if [ "${EVENT_NAME}" = "schedule" ] || [ "${MODE}" = "presets" ]; then
+            echo "base_image=${REGISTRY}/${REPO}/agent:full" >> "$GITHUB_OUTPUT"
+            {
+              echo "tags<<EOF"
+              echo "${REGISTRY}/${REPO}/orca:latest"
+              echo "${REGISTRY}/${REPO}/orca:${BUILD_DATE}-${RUN_NUM}"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          else
+            TAG="${CUSTOM_TAG:-custom}"
+            echo "base_image=${REGISTRY}/${REPO}/agent:${TAG}" >> "$GITHUB_OUTPUT"
+            {
+              echo "tags<<EOF"
+              echo "${REGISTRY}/${REPO}/orca:${TAG}"
+              echo "${REGISTRY}/${REPO}/orca:${TAG}-${BUILD_DATE}-${RUN_NUM}"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and push orca
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile.orca
+          platforms: linux/amd64,linux/arm64
+          push: true
+          pull: true
+          no-cache: ${{ github.event_name == 'schedule' || inputs.force_no_cache == true }}
+          build-args: |
+            BASE_IMAGE=${{ steps.meta.outputs.base_image }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}

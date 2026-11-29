@@ -1,0 +1,44 @@
+# syntax=docker/dockerfile:1
+ARG BASE_IMAGE=agent_base
+FROM ${BASE_IMAGE}
+
+LABEL org.opencontainers.image.title="Orca Remote Server"
+
+ARG TARGETARCH
+
+ENV ORCA_USER_DATA_PATH=/home/agent/.config/orca \
+    PATH="/opt/orca-server/bin:${PATH}"
+
+USER root
+
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+        amd64) ORCA_ARCH="x64" ;; \
+        arm64) ORCA_ARCH="arm64" ;; \
+        *) echo "Unsupported arch: ${TARGETARCH}" && exit 1 ;; \
+    esac; \
+    mkdir -p /tmp/orca-dl /opt/orca-server "${ORCA_USER_DATA_PATH}"; \
+    curl -fsSL \
+        -H "Accept: application/vnd.github+json" \
+        -H "X-GitHub-Api-Version: 2022-11-28" \
+        https://api.github.com/repos/stablyai/orca/releases/latest \
+        -o /tmp/orca-dl/release.json; \
+    TAR_URL=$(jq -r --arg a "${ORCA_ARCH}" '.assets[]?.browser_download_url | select(test("orca-server-linux-" + $a + "\\.tar\\.gz$"))' /tmp/orca-dl/release.json | head -n 1); \
+    SUM_URL=$(jq -r '.assets[]?.browser_download_url | select(test("orca-server-sha256sums\\.txt$"))' /tmp/orca-dl/release.json | head -n 1); \
+    test -n "${TAR_URL}"; \
+    curl -fL "${TAR_URL}" -o "/tmp/orca-dl/orca-server-linux-${ORCA_ARCH}.tar.gz"; \
+    if [ -n "${SUM_URL}" ]; then \
+        curl -fL "${SUM_URL}" -o /tmp/orca-dl/orca-server-sha256sums.txt; \
+        (cd /tmp/orca-dl && sha256sum --check --ignore-missing orca-server-sha256sums.txt); \
+    fi; \
+    tar -xzf "/tmp/orca-dl/orca-server-linux-${ORCA_ARCH}.tar.gz" -C /opt/orca-server --strip-components=1; \
+    chown -R "${APP_USER}:${APP_USER}" /opt/orca-server "${ORCA_USER_DATA_PATH}"; \
+    rm -rf /tmp/orca-dl; \
+    /opt/orca-server/bin/orca-ide --version
+
+COPY --chmod=755 entrypoint-orca.sh /usr/local/bin/entrypoint-orca.sh
+
+USER ${APP_USER}
+
+EXPOSE 6768
+ENTRYPOINT ["/usr/local/bin/entrypoint-orca.sh"]

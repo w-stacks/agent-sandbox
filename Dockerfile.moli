@@ -1,0 +1,50 @@
+# syntax=docker/dockerfile:1
+FROM rust:slim-trixie AS builder
+
+ARG MOLI_VERSION=main
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl ca-certificates git pkg-config libssl-dev libfontconfig1-dev xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN set -eux; \
+    mkdir -p /out; \
+    if curl --proto '=https' --tlsv1.2 -fsSL \
+        https://github.com/lexmount/moli/releases/latest/download/moli-installer.sh \
+        | sh; then \
+        echo "Installed prebuilt moli via official installer"; \
+        MOLI_BIN="$(PATH="/root/.local/bin:/usr/local/bin:${PATH}" command -v moli)"; \
+        if [ "${MOLI_BIN}" != "/out/moli" ]; then \
+            mv "${MOLI_BIN}" /out/moli; \
+        fi; \
+    else \
+        echo "Falling back to building lexmount/moli (${MOLI_VERSION}) from source..."; \
+        git clone --depth 1 --branch "${MOLI_VERSION}" https://github.com/lexmount/moli.git /tmp/moli-src; \
+        cd /tmp/moli-src; \
+        if [ -f Cargo.lock ]; then cargo build --release --locked; else cargo build --release; fi; \
+        mv target/release/moli /out/moli; \
+    fi; \
+    chmod +x /out/moli
+
+FROM debian:trixie-slim
+
+LABEL org.opencontainers.image.title="Moli Headless CDP Browser"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    fontconfig \
+    fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -m -u 10001 -s /usr/sbin/nologin moli
+
+COPY --from=builder /out/moli /usr/local/bin/moli
+
+# 在最终运行镜像内校验所有动态库依赖完整且可执行
+RUN moli --help >/dev/null
+
+USER moli
+EXPOSE 9222
+
+ENTRYPOINT ["moli"]
+CMD ["serve", "--host", "0.0.0.0", "--port", "9222"]

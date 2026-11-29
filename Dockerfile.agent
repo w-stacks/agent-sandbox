@@ -1,0 +1,135 @@
+# syntax=docker/dockerfile:1
+FROM debian:trixie-slim
+
+LABEL org.opencontainers.image.title="Multi-Agent Base Workstation" \
+      org.opencontainers.image.description="Debian 13 Slim + zsh/oh-my-zsh + on-demand mise & Coding Agents"
+
+ARG PUID=1000
+ARG PGID=1000
+ARG INSTALL_BUILD_TOOLS=false
+
+# === Coding Agents 按需安装开关 ===
+ARG INSTALL_ANTIGRAVITY=true
+ARG INSTALL_CLAUDE=false
+ARG INSTALL_CODEX=false
+ARG INSTALL_GOOSE=false
+ARG INSTALL_PI=false
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    SHELL=/usr/bin/zsh \
+    APP_USER=agent \
+    APP_HOME=/home/agent \
+    MISE_DATA_DIR=/home/agent/.local/share/mise \
+    MISE_CONFIG_DIR=/home/agent/.config/mise \
+    MISE_CACHE_DIR=/home/agent/.cache/mise \
+    MISE_AUTO_INSTALL=true \
+    MISE_TRUSTED_CONFIG_PATHS="/workspace:/home/agent/.config/mise" \
+    CLAUDE_CONFIG_DIR=/home/agent/.claude \
+    PATH="/home/agent/.local/share/mise/shims:/home/agent/.local/bin:/usr/local/bin:${PATH}"
+
+# 1. 基础系统工具（Debian 默认自带 bash；额外安装 zsh 与工具解压/搜索依赖）
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    wget \
+    git \
+    zsh \
+    jq \
+    bzip2 \
+    unzip \
+    xz-utils \
+    openssh-client \
+    procps \
+    ripgrep \
+    fd-find \
+    && if [ "${INSTALL_BUILD_TOOLS}" = "true" ]; then \
+        apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev zlib1g-dev libffi-dev libsqlite3-dev; \
+    fi \
+    && rm -rf /var/lib/apt/lists/*
+
+# 2. 创建非 root 用户（默认 Shell 为 zsh）与基础持久化挂载点
+RUN groupadd -g "${PGID}" "${APP_USER}" \
+    && useradd -m -u "${PUID}" -g "${PGID}" -s /usr/bin/zsh "${APP_USER}" \
+    && mkdir -p /workspace \
+        "${APP_HOME}/.local/bin" \
+        "${APP_HOME}/.local/share/mise" \
+        "${APP_HOME}/.cache/mise" \
+        "${APP_HOME}/.config/mise" \
+        "${APP_HOME}/.agents" \
+        "${APP_HOME}/.config/goose" \
+        "${APP_HOME}/.gemini" \
+        "${APP_HOME}/.claude" \
+        "${APP_HOME}/.codex" \
+        "${APP_HOME}/.pi" \
+    && chown -R "${PUID}:${PGID}" /workspace "${APP_HOME}"
+
+# 3. 仅安装 mise 本体，不预装语言运行时
+RUN curl -fsSL https://mise.run | MISE_INSTALL_PATH=/usr/local/bin/mise sh \
+    && chmod +x /usr/local/bin/mise
+
+# 4. 拷贝全局 mise 策略配置与基础启动脚本
+COPY --chown=${PUID}:${PGID} config/mise.toml "${APP_HOME}/.config/mise/config.toml"
+COPY --chmod=755 entrypoint.sh /usr/local/bin/entrypoint.sh
+
+# 以下步骤全程以非 root 用户执行
+USER ${APP_USER}
+WORKDIR /workspace
+
+# 5. 安装配置 Oh My Zsh（默认主题设为 random，自动激活 mise）
+RUN RUNZSH=no CHSH=no KEEP_ZSHRC=no \
+    sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)" \
+    && sed -i 's/^ZSH_THEME=.*/ZSH_THEME="random"/' "${APP_HOME}/.zshrc" \
+    && { \
+        echo ''; \
+        echo '# === Workstation PATH & mise activation ==='; \
+        echo 'export PATH="$HOME/.local/bin:$PATH"'; \
+        echo 'eval "$(mise activate zsh)"'; \
+    } >> "${APP_HOME}/.zshrc"
+
+# 6. 按需安装 Coding Agents（独立层，避免互扰 BuildKit 缓存）
+RUN if [ "${INSTALL_ANTIGRAVITY}" = "true" ]; then \
+        curl -fsSL https://antigravity.google/cli/install.sh | bash \
+        && agy --version; \
+    fi
+
+RUN if [ "${INSTALL_CLAUDE}" = "true" ]; then \
+        curl -fsSL https://claude.ai/install.sh | bash \
+        && claude --version; \
+    fi
+
+RUN if [ "${INSTALL_CODEX}" = "true" ]; then \
+        mkdir -p "${APP_HOME}/.local/share/codex" \
+        && curl -fsSL https://chatgpt.com/codex/install.sh \
+            | CODEX_HOME="${APP_HOME}/.local/share/codex" CODEX_NON_INTERACTIVE=1 sh \
+        && codex --version; \
+    fi
+
+RUN if [ "${INSTALL_GOOSE}" = "true" ]; then \
+        curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | CONFIGURE=false bash \
+        && goose --version; \
+    fi
+
+RUN if [ "${INSTALL_PI}" = "true" ]; then \
+        set -eux; \
+        PI_RT="${APP_HOME}/.local/share/pi-runtime"; \
+        mkdir -p "${PI_RT}/npm"; \
+        MISE_DATA_DIR="${PI_RT}/mise" MISE_CACHE_DIR="/tmp/mise-pi-cache" mise install node@24; \
+        NODE_BIN_DIR="$(MISE_DATA_DIR="${PI_RT}/mise" mise exec node@24 -- node -p 'require("path").dirname(process.execPath)')"; \
+        ln -sfn "${NODE_BIN_DIR}" "${PI_RT}/node-bin"; \
+        PATH="${PI_RT}/node-bin:${PATH}" npm install -g \
+            --prefix "${PI_RT}/npm" \
+            --cache /tmp/npm-pi-cache \
+            --ignore-scripts \
+            @earendil-works/pi-coding-agent; \
+        printf '#!/bin/sh\nexport PATH="%s/node-bin:%s/npm/bin:$PATH"\nexec "%s/npm/bin/pi" "$@"\n' \
+            "${PI_RT}" "${PI_RT}" "${PI_RT}" > "${APP_HOME}/.local/bin/pi"; \
+        chmod +x "${APP_HOME}/.local/bin/pi"; \
+        rm -rf /tmp/mise-pi-cache /tmp/npm-pi-cache; \
+        pi --version; \
+    fi
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+CMD ["sleep", "infinity"]
