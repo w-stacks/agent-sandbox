@@ -117,7 +117,7 @@ trap cleanup EXIT
 log "Phase 1: Static & Syntax Validation"
 
 bash -n entrypoint.sh entrypoint-multica.sh entrypoint-orca.sh \
-    tests/run-functional-tests.sh tests/run-rootless-tests.sh
+    tests/run-functional-tests.sh tests/run-rootless-tests.sh scripts/rootless-fix-data-ownership.sh
 python3 -m py_compile tests/cdp_probe.py
 
 # Generate a complete, deterministic CI .env (full preset) instead of appending duplicate keys
@@ -168,6 +168,27 @@ sudo chown -R 1000:1000 data
 docker compose --profile multica --profile orca build
 echo "[OK] All 4 images built successfully"
 
+# The rootless permission-fix layer must only touch entries lacking other r/x bits (no ~/.local copy-up bloat)
+assert_small_layer() {
+    local image="$1"
+    local marker="$2"
+    local line size
+    line="$(docker history --no-trunc --format '{{.Size}}|{{.CreatedBy}}' "${image}" | grep -F "${marker}" | head -n 1 || true)"
+    test -n "${line}" || fail "Could not find layer containing '${marker}' in ${image}"
+    size="${line%%|*}"
+    echo "${image} permission-fix layer size: ${size}"
+    if printf '%s' "${size}" | grep -qE '^[0-9.]+GB$'; then
+        fail "${image} permission-fix layer is ${size}; recursive copy-up bloat detected"
+    fi
+    if printf '%s' "${size}" | grep -qE '^[0-9.]+MB$'; then
+        awk -v s="${size%MB}" 'BEGIN { exit !(s < 50) }' \
+            || fail "${image} permission-fix layer is ${size} (>= 50MB); recursive copy-up bloat detected"
+    fi
+}
+assert_small_layer agent-workstation:local "Permission fixes applied"
+assert_small_layer agent-multica:local "Multica permission fixes applied"
+docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | grep -E 'agent-|moli-' || true
+
 # ==============================================================================
 # Phase 3: Main Stack (agent + internal Distroless moli) Functional Tests
 # ==============================================================================
@@ -208,6 +229,13 @@ docker compose exec -T agent zsh -c '
     pi --version
 '
 echo "[OK] All 5 Coding Agent CLIs and runtime invariants verified"
+
+AGENT_LOGS="$(docker logs agent-workstation 2>&1 || true)"
+if printf '%s' "${AGENT_LOGS}" | grep -q "\[agent-sandbox\] WARN"; then
+    echo "${AGENT_LOGS}"
+    fail "Rootful agent with correctly owned data must not emit [agent-sandbox] WARN messages"
+fi
+echo "[OK] No ownership/rootless warnings on correctly configured rootful stack"
 
 VERSION_JSON="$(docker compose exec -T agent curl -sf http://172.28.0.10:9222/json/version)"
 echo "${VERSION_JSON}" | jq .
@@ -507,5 +535,19 @@ assert_rootful_guard() {
 assert_rootful_guard agent run --rm -T agent true
 assert_rootful_guard multica-edge --profile multica run --rm -T multica-edge
 assert_rootful_guard orca-server --profile orca run --rm -T orca-server
+
+# Migration script must refuse on rootful Docker (chown 0:0 would hand files to real host root)
+OWNER_BEFORE="$(stat -c '%u:%g' data/workspace)"
+set +e
+MIGRATE_OUT="$(bash scripts/rootless-fix-data-ownership.sh 2>&1)"
+MIGRATE_RC=$?
+set -e
+echo "${MIGRATE_OUT}"
+[ "${MIGRATE_RC}" -ne 0 ] || fail "rootless-fix-data-ownership.sh must refuse to run on rootful Docker"
+printf '%s' "${MIGRATE_OUT}" | grep -q "not running in rootless mode" \
+    || fail "rootless-fix-data-ownership.sh did not print expected rootful refusal"
+test "$(stat -c '%u:%g' data/workspace)" = "${OWNER_BEFORE}" \
+    || fail "rootless-fix-data-ownership.sh changed ownership on rootful Docker"
+echo "[OK] Migration script refused on rootful Docker without touching data"
 
 log "ALL ROOTFUL FUNCTIONAL TESTS PASSED!"

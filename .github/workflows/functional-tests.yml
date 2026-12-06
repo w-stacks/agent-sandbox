@@ -46,6 +46,10 @@ jobs:
       - name: Set up and start Rootless Docker daemon
         run: |
           set -euxo pipefail
+          # Capture the system dockerd version BEFORE stopping it (docker version fails once the daemon is down)
+          DOCKER_VER="$(docker version --format '{{.Server.Version}}' | sed 's/+.*//')"
+          echo "System dockerd version: ${DOCKER_VER}"
+
           # Stop system rootful daemon to avoid competing for resources/subnets
           sudo systemctl stop docker.service docker.socket || true
 
@@ -65,7 +69,6 @@ jobs:
           # Ensure dockerd-rootless.sh is available (apt package or official static extras tarball)
           if ! command -v dockerd-rootless.sh >/dev/null 2>&1; then
             if ! sudo apt-get install -y --no-install-recommends docker-ce-rootless-extras; then
-              DOCKER_VER="$(docker version --format '{{.Client.Version}}' | sed 's/+.*//')"
               mkdir -p "${HOME}/bin"
               curl -fsSL "https://download.docker.com/linux/static/stable/x86_64/docker-rootless-extras-${DOCKER_VER}.tgz" \
                 | tar -xz --strip-components=1 -C "${HOME}/bin"

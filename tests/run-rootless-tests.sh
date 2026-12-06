@@ -97,6 +97,67 @@ rc_compose --profile multica --profile orca build
 echo "[OK] All 4 images built under Rootless Docker"
 
 # ==============================================================================
+# Phase 2b: Legacy Data Migration & Missing-Override Detection
+#   Reproduce the original problem (container UID 1000 -> host subuid), verify warnings,
+#   then verify scripts/rootless-fix-data-ownership.sh restores host-user ownership.
+# ==============================================================================
+log "Phase 2b: Legacy Data Migration & Missing-Override Detection"
+
+# Simulate legacy data previously written by container UID 1000 (host subuid) under Rootless Docker
+docker run --rm --network none -v "${ROOT_DIR}/data:/data" busybox:1.37 chown -hR 1000:1000 /data
+LEGACY_OWNER="$(stat -c '%u' data/workspace)"
+[ "${LEGACY_OWNER}" != "${HOST_UID}" ] || fail "Legacy simulation failed: data/workspace still owned by host user"
+echo "Legacy data owner on host: ${LEGACY_OWNER} (host user is ${HOST_UID})"
+
+# Without the override: container runs as UID 1000 -> must warn about the missing rootless override
+set +e
+NO_OVERRIDE_OUT="$(docker compose run --rm --no-deps -T agent sh -c '
+    echo legacy > /workspace/legacy.txt
+    mkdir -p "${HOME}/.gemini/legacy" && echo legacy > "${HOME}/.gemini/legacy/state.txt"
+' 2>&1)"
+NO_OVERRIDE_RC=$?
+set -e
+echo "${NO_OVERRIDE_OUT}"
+[ "${NO_OVERRIDE_RC}" -eq 0 ] || fail "Legacy (no-override) run failed unexpectedly"
+printf '%s' "${NO_OVERRIDE_OUT}" | grep -q "inside a user namespace (Rootless Docker or userns-remap)" \
+    || fail "Missing-override warning was not printed under Rootless Docker"
+[ "$(stat -c '%u' data/workspace/legacy.txt)" != "${HOST_UID}" ] \
+    || fail "Expected legacy file to be owned by a host subuid (original problem not reproduced)"
+echo "[OK] Original ownership mismatch reproduced and missing-override warning printed"
+
+# With the override but before migration: UID 0 (no CAP_DAC_OVERRIDE) must warn and be unable to write legacy files
+set +e
+PRE_MIGRATE_OUT="$(rc_compose run --rm --no-deps -T agent sh -c 'echo new >> /workspace/legacy.txt' 2>&1)"
+PRE_MIGRATE_RC=$?
+set -e
+echo "${PRE_MIGRATE_OUT}"
+[ "${PRE_MIGRATE_RC}" -ne 0 ] || fail "UID 0 should not be able to write subuid-owned legacy files before migration"
+printf '%s' "${PRE_MIGRATE_OUT}" | grep -q "Persistent mount ownership mismatch detected" \
+    || fail "Ownership mismatch warning was not printed before migration"
+printf '%s' "${PRE_MIGRATE_OUT}" | grep -q "scripts/rootless-fix-data-ownership.sh" \
+    || fail "Ownership warning did not point to the migration script"
+echo "[OK] Pre-migration ownership warning printed with migration guidance"
+
+# Run the migration script and verify everything is owned by the host user
+bash scripts/rootless-fix-data-ownership.sh
+LEFTOVER="$(find data \( ! -uid "${HOST_UID}" -o ! -gid "${HOST_GID}" \) -print -quit)"
+test -z "${LEFTOVER}" || fail "Files still not owned by host user after migration: ${LEFTOVER}"
+
+POST_MIGRATE_OUT="$(rc_compose run --rm --no-deps -T agent sh -c '
+    echo migrated >> /workspace/legacy.txt
+    echo migrated >> "${HOME}/.gemini/legacy/state.txt"
+' 2>&1)"
+echo "${POST_MIGRATE_OUT}"
+if printf '%s' "${POST_MIGRATE_OUT}" | grep -q "\[agent-sandbox\] WARN"; then
+    fail "Warnings still printed after migration"
+fi
+echo "host edit after migration" >> data/workspace/legacy.txt
+grep -q "migrated" data/workspace/legacy.txt
+grep -q "migrated" data/state/gemini/legacy/state.txt
+rm -rf data/workspace/legacy.txt data/state/gemini/legacy
+echo "[OK] Migration script restored host-user ownership; container and host can both write without sudo"
+
+# ==============================================================================
 # Phase 3: Agent + Distroless moli Startup, Bidirectional File Ownership & CLIs
 # ==============================================================================
 log "Phase 3: Bidirectional File Ownership, zsh & All 5 CLIs under Rootless Docker"
@@ -148,6 +209,9 @@ ZSH_OUT="$(rc_compose exec -T agent zsh -i -c '
 echo "${ZSH_OUT}"
 if printf '%s' "${ZSH_OUT}" | grep -qi "Insecure completion-dependent directories"; then
     fail "oh-my-zsh emitted compfix warning under Rootless UID 0"
+fi
+if printf '%s' "${ZSH_OUT}" | grep -qiE "permission denied|\[agent-sandbox\] WARN"; then
+    fail "zsh startup under Rootless UID 0 emitted permission errors or ownership warnings"
 fi
 echo "[OK] zsh, oh-my-zsh, mise, and all 5 CLIs work under Rootless UID 0 with cap_drop: ALL"
 

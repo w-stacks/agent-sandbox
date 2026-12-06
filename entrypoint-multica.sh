@@ -64,6 +64,5 @@ case "${AUTH_RC}" in
         ;;
 esac
 
-# 复用底座初始化脚本后，前台 PID 1 启动 Multica 边缘运行时
-exec /usr/local/bin/entrypoint.sh \
-    multica "${MULTICA_PROFILE[@]}" daemon start --foreground --no-auto-update "$@"
+# 底座初始化（守卫与目录检查）已在脚本开头执行过，此处直接以前台 PID 1 启动 Multica 边缘运行时，避免重复告警
+exec multica "${MULTICA_PROFILE[@]}" daemon start --foreground --no-auto-update "$@"
