@@ -13,7 +13,7 @@ The project follows a decoupled **6-image architecture ("Unified Agent Base + De
 | `agent` | `Dockerfile.agent` | `debian:trixie-slim` | Interactive `zsh` workstation with `mise` and opt-in Coding Agents | Default |
 | `multica-edge` | `Dockerfile.multica` | `agent` | Runs the Multica edge daemon in the foreground as PID 1 | `--profile multica` |
 | `orca-server` | `Dockerfile.orca` | `agent` | Runs `orca-ide serve` in headless remote server mode | `--profile orca` |
-| `paseo-server` | `Dockerfile.paseo` | `agent` | Runs the Paseo daemon & bundled Web UI (`0.0.0.0:6767`) with an isolated Node 22 runtime | `--profile paseo` |
+| `paseo-server` | `Dockerfile.paseo` | `agent` | Runs the Paseo daemon & bundled Web UI (`0.0.0.0:6767`) with an isolated Node 24 runtime | `--profile paseo` |
 | `moli` | `Dockerfile.moli` | `gcr.io/distroless/cc-debian13:nonroot` | Private Rust CDP / WebDriver browser on Google Distroless (UID `65532`, no shell / package manager, read-only rootfs, internal fixed IP `http://172.28.0.10:9222`) | Starts automatically |
 | `paseo-relay` | `Dockerfile.paseo-relay` | `debian:trixie-slim` | Standalone Elixir/OTP E2EE WebSocket relay (UID `10001`, non-distributed, read-only rootfs, isolated `paseo_relay_net`) | `--profile paseo-relay` |
 
@@ -253,7 +253,7 @@ pi                         # Pi Coding Agent (run /login inside the session)
 
 #### 5.1 Paseo Server (`--profile paseo`)
 
-`paseo-server` inherits from `agent` and installs a pinned npm release of `@getpaseo/cli` (which bundles `@getpaseo/server`, prebuilt `node-pty`, and the self-hosted Web UI) into an isolated Node 22 runtime under `~/.local/share/paseo-runtime`, leaving your workspace `PATH` and `mise` shims untouched.
+`paseo-server` inherits from `agent` and installs a pinned npm release of `@getpaseo/cli` (which bundles `@getpaseo/server`, prebuilt `node-pty`, and the self-hosted Web UI) into an isolated Node 24 runtime under `~/.local/share/paseo-runtime`, leaving your workspace `PATH` and `mise` shims untouched.
 
 1. Start `paseo-server` (bound to `127.0.0.1:6767` by default; `PASEO_RELAY_ENABLED=false` by default so it does not silently connect to `relay.paseo.sh`):
    ```bash

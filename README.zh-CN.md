@@ -13,7 +13,7 @@
 | `agent` | `Dockerfile.agent` | `debian:trixie-slim` | 交互式 `zsh` 工作站，内置 `mise` 与按需安装的 Coding Agents | 默认启动 |
 | `multica-edge` | `Dockerfile.multica` | `agent` | 前台 PID 1 运行 Multica 边缘守护进程 | `--profile multica` |
 | `orca-server` | `Dockerfile.orca` | `agent` | 以无头远程服务模式运行 `orca-ide serve` | `--profile orca` |
-| `paseo-server` | `Dockerfile.paseo` | `agent` | 运行 Paseo 守护进程与内置 Web UI（`0.0.0.0:6767`），内置隔离 Node 22 运行时 | `--profile paseo` |
+| `paseo-server` | `Dockerfile.paseo` | `agent` | 运行 Paseo 守护进程与内置 Web UI（`0.0.0.0:6767`），内置隔离 Node 24 运行时 | `--profile paseo` |
 | `moli` | `Dockerfile.moli` | `gcr.io/distroless/cc-debian13:nonroot` | 基于 Google Distroless 的私有 Rust CDP / WebDriver 浏览器（UID `65532`，无 shell / 包管理器，只读根文件系统，内部固定 IP `http://172.28.0.10:9222`） | 自动随栈启动 |
 | `paseo-relay` | `Dockerfile.paseo-relay` | `debian:trixie-slim` | 独立 Elixir/OTP 端到端加密 WebSocket 中继（UID `10001`，关闭分布式，只读根文件系统，独立 `paseo_relay_net`） | `--profile paseo-relay` |
 
@@ -253,7 +253,7 @@ pi                         # Pi Coding Agent（进入会话后执行 /login）
 
 #### 5.1 Paseo 服务端（`--profile paseo`）
 
-`paseo-server` 继承 `agent` 底座，在 `~/.local/share/paseo-runtime` 隔离的 Node 22 运行时中安装固定版本的 `@getpaseo/cli`（已自带 `@getpaseo/server`、`node-pty` 预编译二进制与自托管 Web UI），不污染工作区全局 `PATH` 与 `mise` shims。
+`paseo-server` 继承 `agent` 底座，在 `~/.local/share/paseo-runtime` 隔离的 Node 24 运行时中安装固定版本的 `@getpaseo/cli`（已自带 `@getpaseo/server`、`node-pty` 预编译二进制与自托管 Web UI），不污染工作区全局 `PATH` 与 `mise` shims。
 
 1. 启动 `paseo-server`（默认仅绑定 `127.0.0.1:6767`，且显式设置 `PASEO_RELAY_ENABLED=false` 避免悄悄外连 `relay.paseo.sh`）：
    ```bash

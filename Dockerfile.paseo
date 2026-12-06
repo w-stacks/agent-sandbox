@@ -3,7 +3,7 @@ ARG BASE_IMAGE=agent_base
 FROM ${BASE_IMAGE}
 
 ARG PASEO_VERSION=0.19.2
-ARG PASEO_NODE_VERSION=22
+ARG PASEO_NODE_VERSION=24
 
 LABEL org.opencontainers.image.title="Paseo Server" \
       org.opencontainers.image.version="${PASEO_VERSION}"
