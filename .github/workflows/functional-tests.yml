@@ -101,6 +101,12 @@ jobs:
           cat "/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers"
 
           # --force: the rootful daemon is stopped but its packages/socket unit are still installed
+          # The setuptool verifies the install with "${BIN}/docker version", where BIN is its own directory;
+          # the static rootless-extras tarball ships no docker CLI, so link the system CLI next to it.
+          SETUPTOOL_DIR="$(dirname "$(command -v dockerd-rootless-setuptool.sh)")"
+          if [ ! -x "${SETUPTOOL_DIR}/docker" ]; then
+            ln -sf "$(command -v docker)" "${SETUPTOOL_DIR}/docker"
+          fi
           dockerd-rootless-setuptool.sh install --force
 
           DOCKER_SOCK="unix://${XDG_RUNTIME_DIR}/docker.sock"
