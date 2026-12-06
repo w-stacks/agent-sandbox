@@ -354,13 +354,21 @@ log "Phase 4: Multica Edge & Orca Server under Rootless Docker"
 rc_compose --profile multica run --rm -T --entrypoint multica multica-edge version
 
 set +e
-MULTICA_OUT="$(timeout 120 rc_compose --profile multica run --rm -T multica-edge 2>&1)"
+# NOTE: `timeout` cannot execute shell functions (rc_compose), so call the docker binary directly
+MULTICA_OUT="$(timeout 120 docker compose -f docker-compose.yml -f docker-compose.rootless.yml \
+    --profile multica run --rm -T multica-edge 2>&1)"
 MULTICA_RC=$?
 set -e
 echo "${MULTICA_OUT}"
+summary_block "multica-edge unauthenticated startup under Rootless Docker (rc=${MULTICA_RC})" "${MULTICA_OUT}"
+[ "${MULTICA_RC}" -ne 124 ] || fail "Unauthenticated multica-edge hung instead of exiting under Rootless Docker"
+[ "${MULTICA_RC}" -ne 127 ] || fail "multica-edge test command not found (rc=127); test harness error"
 [ "${MULTICA_RC}" -ne 0 ] || fail "Unauthenticated multica-edge should exit non-zero"
 printf '%s' "${MULTICA_OUT}" | grep -q "Multica CLI is not authenticated" \
     || fail "Unauthenticated multica-edge under Rootless Docker did not print login guidance (may have been blocked by uid_map guard)"
+if printf '%s' "${MULTICA_OUT}" | grep -q "Refusing to start as UID 0"; then
+    fail "uid_map guard wrongly refused multica-edge under Rootless Docker"
+fi
 echo "[OK] multica-edge passed uid_map guard and printed login guidance under Rootless Docker"
 
 rc_compose --profile orca run --rm -T --entrypoint orca-ide orca-server --version
