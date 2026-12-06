@@ -325,7 +325,7 @@ curl -sf "https://moli.example.com/json/version?token=<your-token>" | jq .
 # 无 Token 请求返回 HTTP 401；携带 Origin 请求头返回 HTTP 403
 ```
 
-**CDP 客户端连接方式：** 由于 Caddy 将上游 `Host` 改写为 `127.0.0.1:9222`，`/json/version` 返回的 `webSocketDebuggerUrl` 为 `ws://127.0.0.1:9222/devtools/browser/<uuid>`，外部无法直接连接，Puppeteer `browserURL`、Playwright `connectOverCDP("https://...")` 等自动发现方式不可用。请取出其路径自行拼接公网地址，并作为 `browserWSEndpoint` 传入：
+**CDP 客户端连接方式：** `moli-public` 绑定在 `0.0.0.0`，因此 `/json/version` 返回的 `webSocketDebuggerUrl` 为 `ws://0.0.0.0:9222/devtools/browser/<uuid>`（CI 实测），外部无法直接连接，Puppeteer `browserURL`、Playwright `connectOverCDP("https://...")` 等自动发现方式不可用。请取出其路径自行拼接公网地址，并作为 `browserWSEndpoint` 传入：
 ```bash
 WS_PATH=$(curl -sf -H "Authorization: Bearer <your-token>" https://moli.example.com/json/version \
   | jq -r '.webSocketDebuggerUrl' | sed -E 's#^ws://[^/]+##')

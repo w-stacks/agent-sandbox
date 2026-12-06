@@ -16,6 +16,13 @@ CADDY_CONTAINER="ci-caddy-docker-proxy"
 FIXTURE_CONTAINER="ci-http-fixture"
 FIXTURE_MARKER="agent-sandbox-ci-fixture-ok"
 CADDY_NETWORK="caddy_ext"
+CADDY_SUBNET="172.30.0.0/24"
+CONTROL_MOLI="ci-moli-control"
+CONTROL_MOLI_IP="172.30.0.20"
+PRIVATE_FIXTURE="ci-private-fixture"
+PRIVATE_FIXTURE_IP="172.30.0.30"
+PRIVATE_MARKER="agent-sandbox-private-fixture-reached"
+CDP_VENV="/tmp/cdp-venv"
 MOLI_PUBLIC_TOKEN="ci-super-secret-token-12345"
 MOLI_PUBLIC_SITE="http://moli.localhost"
 CADDY_PORT="18080"
@@ -75,12 +82,13 @@ cleanup() {
     if [ "${exit_code}" -ne 0 ]; then
         echo "--- Diagnostic logs before cleanup ---"
         docker compose --profile multica --profile orca ps -a
-        for c in moli-browser "${FIXTURE_CONTAINER}" orca-remote-server moli-standalone moli-public "${CADDY_CONTAINER}"; do
+        for c in moli-browser "${FIXTURE_CONTAINER}" orca-remote-server moli-standalone moli-public "${CADDY_CONTAINER}" "${CONTROL_MOLI}" "${PRIVATE_FIXTURE}"; do
             echo "--- ${c} ---"
             docker logs "${c}" 2>&1 | tail -n 50
         done
     fi
     public_compose down -v --remove-orphans >/dev/null 2>&1
+    docker rm -f "${CONTROL_MOLI}" "${PRIVATE_FIXTURE}" >/dev/null 2>&1
     docker rm -f "${CADDY_CONTAINER}" >/dev/null 2>&1
     docker network rm "${CADDY_NETWORK}" >/dev/null 2>&1
     standalone_compose client-example.compose.yml down -v --remove-orphans >/dev/null 2>&1
@@ -285,7 +293,7 @@ echo "[OK] Standalone moli and cross-network client verified"
 # ==============================================================================
 log "Phase 7: Public moli + caddy-docker-proxy Reverse Proxy & Auth"
 
-docker network create "${CADDY_NETWORK}"
+docker network create --subnet "${CADDY_SUBNET}" "${CADDY_NETWORK}"
 docker run -d \
     --name "${CADDY_CONTAINER}" \
     --network "${CADDY_NETWORK}" \
@@ -385,5 +393,92 @@ WS_STATUS="$(ws_handshake "${PROXY_BASE}${WS_PATH}")"
 echo "WebSocket (no token): ${WS_STATUS}"
 printf '%s' "${WS_STATUS}" | grep -q " 401" || fail "WebSocket upgrade without token was not rejected with 401"
 echo "[OK] WebSocket upgrade auth & CSWSH checks passed"
+
+# ==============================================================================
+# Phase 8: moli-public --block-private-networks (SSRF) Enforcement via Real CDP Navigation
+# ==============================================================================
+log "Phase 8: moli-public --block-private-networks Enforcement"
+
+python3 -m venv "${CDP_VENV}"
+"${CDP_VENV}/bin/pip" install --quiet --disable-pip-version-check websocket-client==1.8.0
+
+# Private-IP HTTP fixture on caddy_ext (same network moli-public lives on)
+docker run -d --name "${PRIVATE_FIXTURE}" --network "${CADDY_NETWORK}" --ip "${PRIVATE_FIXTURE_IP}" \
+    --read-only --tmpfs /www --cap-drop ALL --security-opt no-new-privileges:true \
+    busybox:1.37 sh -c "echo '<html><head><title>${PRIVATE_MARKER}</title></head><body><h1>${PRIVATE_MARKER}</h1></body></html>' > /www/index.html && exec httpd -f -p 8080 -h /www"
+
+# Control moli: same image, same network, WITHOUT --block-private-networks.
+# Proves the probe and moli navigation work, so a "blocked" result on moli-public is meaningful.
+docker run -d --name "${CONTROL_MOLI}" --network "${CADDY_NETWORK}" --ip "${CONTROL_MOLI_IP}" \
+    --read-only --tmpfs /tmp:size=256m,noexec,nosuid --shm-size 512m \
+    --cap-drop ALL --security-opt no-new-privileges:true \
+    moli-browser:local serve --host "${CONTROL_MOLI_IP}" --port 9222
+
+CONTROL_READY=false
+for _ in $(seq 1 30); do
+    if curl -sf "http://${CONTROL_MOLI_IP}:9222/json/version" >/dev/null; then
+        CONTROL_READY=true
+        break
+    fi
+    sleep 1
+done
+test "${CONTROL_READY}" = "true" || fail "Control moli did not become reachable at ${CONTROL_MOLI_IP}:9222"
+
+probe_control() {
+    "${CDP_VENV}/bin/python" tests/cdp_probe.py --http-base "http://${CONTROL_MOLI_IP}:9222" "$@"
+}
+probe_public() {
+    "${CDP_VENV}/bin/python" tests/cdp_probe.py --http-base "${PROXY_BASE}" \
+        --host-header moli.localhost --token "${MOLI_PUBLIC_TOKEN}" "$@"
+}
+show_probe() {
+    echo "--- $1 ---"
+    printf '%s' "$2" | jq -c '{navigate, evaluateError, probeError, text: (.text // "" | .[0:300])}' 2>/dev/null || printf '%s\n' "$2"
+}
+
+# 8.1 RFC1918 private address (container on the same Docker network)
+PRIVATE_URL="http://${PRIVATE_FIXTURE_IP}:8080/"
+CONTROL_PRIV="$(probe_control --url "${PRIVATE_URL}" --expect "${PRIVATE_MARKER}")" \
+    || { show_probe "control -> ${PRIVATE_URL}" "${CONTROL_PRIV}"; fail "CDP probe against control moli failed"; }
+show_probe "control -> ${PRIVATE_URL}" "${CONTROL_PRIV}"
+printf '%s' "${CONTROL_PRIV}" | grep -q "${PRIVATE_MARKER}" \
+    || fail "Control moli could not render the private fixture; the block test would be meaningless"
+
+PUBLIC_PRIV="$(probe_public --url "${PRIVATE_URL}" --expect "${PRIVATE_MARKER}")" \
+    || { show_probe "moli-public -> ${PRIVATE_URL}" "${PUBLIC_PRIV}"; fail "CDP probe through Caddy against moli-public failed"; }
+show_probe "moli-public -> ${PRIVATE_URL}" "${PUBLIC_PRIV}"
+if printf '%s' "${PUBLIC_PRIV}" | grep -q "${PRIVATE_MARKER}"; then
+    fail "moli-public rendered a private-network page (${PRIVATE_URL}); --block-private-networks is NOT enforced"
+fi
+echo "[OK] moli-public blocked RFC1918 target ${PRIVATE_URL}"
+
+# 8.2 Loopback (moli-public's own CDP endpoint on 127.0.0.1:9222)
+LOOPBACK_URL="http://127.0.0.1:9222/json/version"
+PUBLIC_LOOP="$(probe_public --url "${LOOPBACK_URL}" --expect "webSocketDebuggerUrl")" \
+    || { show_probe "moli-public -> ${LOOPBACK_URL}" "${PUBLIC_LOOP}"; fail "CDP probe (loopback) failed"; }
+show_probe "moli-public -> ${LOOPBACK_URL}" "${PUBLIC_LOOP}"
+if printf '%s' "${PUBLIC_LOOP}" | grep -q "webSocketDebuggerUrl"; then
+    fail "moli-public reached its own loopback CDP endpoint (${LOOPBACK_URL}); loopback is NOT blocked"
+fi
+echo "[OK] moli-public blocked loopback target ${LOOPBACK_URL}"
+
+# 8.3 Link-local cloud metadata endpoint (Azure IMDS is reachable on GitHub-hosted runners)
+METADATA_URL="http://169.254.169.254/metadata/instance?api-version=2021-02-01"
+CONTROL_META="$(probe_control --url "${METADATA_URL}" --wait 6 || true)"
+show_probe "control -> ${METADATA_URL}" "${CONTROL_META}"
+CONTROL_META_TEXT="$(printf '%s' "${CONTROL_META}" | jq -r '.text // ""' 2>/dev/null | tr -s '[:space:]' ' ' | sed 's/^ *//' | cut -c1-40)"
+
+PUBLIC_META="$(probe_public --url "${METADATA_URL}" --wait 6)" \
+    || { show_probe "moli-public -> ${METADATA_URL}" "${PUBLIC_META}"; fail "CDP probe (metadata) failed"; }
+show_probe "moli-public -> ${METADATA_URL}" "${PUBLIC_META}"
+
+if [ -n "${CONTROL_META_TEXT}" ]; then
+    if printf '%s' "${PUBLIC_META}" | jq -r '.text // ""' | tr -s '[:space:]' ' ' | grep -qF "${CONTROL_META_TEXT}"; then
+        fail "moli-public returned the same metadata response as the control moli; 169.254.169.254 is NOT blocked"
+    fi
+    echo "[OK] moli-public blocked link-local metadata endpoint (control saw: '${CONTROL_META_TEXT}')"
+else
+    echo "[WARN] Control moli got no response from ${METADATA_URL} on this runner; metadata check is inconclusive (not counted as pass)"
+fi
 
 log "ALL FUNCTIONAL TESTS PASSED!"

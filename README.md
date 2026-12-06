@@ -325,7 +325,7 @@ curl -sf "https://moli.example.com/json/version?token=<your-token>" | jq .
 # Requests without token -> HTTP 401; requests with Origin header -> HTTP 403
 ```
 
-**Connecting CDP clients:** Because Caddy rewrites the upstream `Host` to `127.0.0.1:9222`, the `webSocketDebuggerUrl` returned by `/json/version` is `ws://127.0.0.1:9222/devtools/browser/<uuid>`, which is not reachable from outside. Auto-discovery (Puppeteer `browserURL`, Playwright `connectOverCDP("https://...")`) therefore will not work. Instead, take the path from that URL and build the public endpoint yourself, then pass it as `browserWSEndpoint`:
+**Connecting CDP clients:** `moli-public` binds to `0.0.0.0`, so the `webSocketDebuggerUrl` returned by `/json/version` is `ws://0.0.0.0:9222/devtools/browser/<uuid>` (observed in CI), which is not reachable from outside. Auto-discovery (Puppeteer `browserURL`, Playwright `connectOverCDP("https://...")`) therefore will not work. Instead, take the path from that URL and build the public endpoint yourself, then pass it as `browserWSEndpoint`:
 ```bash
 WS_PATH=$(curl -sf -H "Authorization: Bearer <your-token>" https://moli.example.com/json/version \
   | jq -r '.webSocketDebuggerUrl' | sed -E 's#^ws://[^/]+##')
