@@ -18,13 +18,17 @@ Built on **Debian 13 (`trixie-slim`)**, the project uses a decoupled **4-image a
 | `Dockerfile.moli` | `moli` (`latest`) | `debian:trixie-slim` | Standalone Rust CDP / WebDriver browser (`lexmount/moli`), read-only root filesystem |
 | `docker-compose.yml` | Internal workstation stack | — | Orchestrates `agent`, `multica-edge`, `orca-server`, and private `moli` |
 | `../moli-public/` | External DMZ stack (standalone) | Reuses `moli` image | Public-facing CDP endpoint attached only to `caddy_ext`, authenticated via `caddy-docker-proxy` |
-| `.github/workflows/build-images.yml` | Multi-arch GHCR packages | — | Scheduled and manual `linux/amd64` + `linux/arm64` builds with OCI repository-link labels |
+| `examples/moli-standalone/` | Standalone `moli` stack (template) | Reuses `moli` image | Independent `moli` on dedicated `moli_net` (`172.29.0.0/24`, fixed IP `172.29.0.10`) + cross-network client example |
+| `examples/moli-public/` | External DMZ stack (template) | Reuses `moli` image | Public-facing CDP endpoint attached only to `caddy_ext`, authenticated via `caddy-docker-proxy` labels (CI-tested reference for `../moli-public/` deployments) |
+| `.github/workflows/build-images.yml` | Multi-arch GHCR packages | — | Scheduled and manual `linux/amd64` + `linux/arm64` builds with OCI repository-link labels, gated by functional tests |
+| `.github/workflows/functional-tests.yml` + `tests/run-functional-tests.sh` | — (no push) | — | End-to-end functional tests on push/PR/dispatch and as Stage 0 pre-publish gate (`workflow_call`). **CI-only** script |
 
 ### 1.2 Network and Security Boundaries (Non-Negotiable Rules)
 
 * **Strict Dual-`moli` Isolation (Option 3):**
   * **Internal `moli`** (inside `agent-sandbox`): Attached **only** to `agent_net` (fixed subnet `172.28.0.0/24`, fixed IP `172.28.0.10:9222`). **Never** attach to `caddy_ext`, and do **not** enable `--block-private-networks`, so local agents can debug dev servers inside the workspace.
-  * **External `moli-public`** (standalone Compose project): Attached **only** to `caddy_ext`. **Never** attach to `agent_net` (prevents lateral movement to internal services such as `orca-server`). Must enforce `--block-private-networks`, `--http-max-total-connections`, and `--http-max-concurrent`, with Caddy blocking all requests carrying an `Origin` header (CSWSH mitigation) and enforcing Bearer/Query Token authentication.
+  * **External `moli-public`** (standalone Compose project, template in `examples/moli-public/`): Attached **only** to `caddy_ext`. **Never** attach to `agent_net` or `moli_net` (prevents lateral movement to internal services such as `orca-server`). Must enforce `--block-private-networks`, `--http-max-total-connections`, and `--http-max-concurrent`, with Caddy blocking all requests carrying an `Origin` header (CSWSH mitigation) and enforcing Bearer/Query Token authentication.
+  * **Standalone `moli`** (`examples/moli-standalone/`): Attached only to its own `moli_net` (`172.29.0.0/24`, `--host 172.29.0.10`); other projects join via `external: true`. Keep its subnet distinct from `agent_net`.
 * **Zero-Privilege Baseline:** Every service runs non-root with `init: true`, `cap_drop: [ALL]`, and `security_opt: [no-new-privileges:true]`. `moli` must keep `read_only: true` with only `/tmp` mounted as `tmpfs`.
 * **Lightweight Base Policy:** `Dockerfile.agent` does not globally preinstall Node.js or Python—language runtimes are managed on demand via `mise`. Do not bundle `multica` or `orca` into the base image.
 
@@ -82,6 +86,24 @@ Every item below stems from a resolved production issue. Do not regress these fi
     * **Cause:** `npx skills add -g` stores skill sources and `.skill-lock.json` under `~/.agents/`.
     * **Rule:** Keep `./data/state/agents:/home/agent/.agents` mounted across all agent services, and pre-create `${APP_HOME}/.agents` in `Dockerfile.agent`.
 
+11. **Caddy `Origin` Block Bypassed by Directive Ordering (`examples/moli-public/`)**
+    * **Symptom:** Requests with a valid token **and** an `Origin` header return HTTP 200 instead of 403.
+    * **Cause:** Caddyfile executes `handle` before a top-level `respond`, so a `caddy.respond: '@has_origin ... 403'` label never runs for authenticated requests.
+    * **Rule:** The `Origin` block must be the **first** `handle` (`caddy.0_handle: "@has_origin"` + `caddy.0_handle.respond`), followed by Bearer/Query `handle` blocks and a final unmatched `handle` returning 401. Never use a top-level `respond` for security checks alongside `handle` blocks.
+
+12. **`docker compose run --entrypoint ""` Falling Back to the Image Entrypoint (`multica-edge` / `orca-server`)**
+    * **Symptom:** One-shot commands such as `login --token` are passed as arguments to `daemon start` (or `orca-ide serve`) and fail.
+    * **Cause:** Some Compose v2 versions treat an empty `--entrypoint` as "unset".
+    * **Rule:** Always override with the target binary itself: `docker compose --profile multica run --rm --entrypoint multica multica-edge --profile container login --token`; `--entrypoint orca-ide orca-server --version`. Keep docs, `entrypoint-multica.sh` guidance text, and tests consistent.
+
+13. **Multica First Start Fails Without Login (`entrypoint-multica.sh`)**
+    * **Symptom:** Fresh `./data/state/multica` → `multica-edge` exits non-zero and restart-loops; `docker compose exec` cannot attach.
+    * **Rule:** `entrypoint-multica.sh` runs a pre-flight `multica --profile container auth status`: authenticated → start daemon; unauthenticated → auto-login via `/run/secrets/multica_pat` if mounted, otherwise print login guidance and `exit 1`; subcommand unsupported (`unknown command`) → warn and start the daemon anyway (never block already-authenticated users). CI must assert that `multica auth --help` lists `status`.
+
+14. **Functional Test Script Is Destructive Outside CI (`tests/run-functional-tests.sh`)**
+    * **Cause:** It overwrites `.env`, runs `sudo chown -R 1000:1000 data`, and runs `docker compose down -v` on all stacks.
+    * **Rule:** Keep the `CI=true` guard at the top. Never run it on a developer workstation; trigger `.github/workflows/functional-tests.yml` instead. Do not run local tests without explicit user permission.
+
 ---
 
 ## 3. Common Development, Build & Verification Commands
@@ -128,18 +150,29 @@ docker compose ps
 docker compose exec agent zsh -c 'agy --version; claude --version; codex --version; mise --version'
 
 # 3. Zero-dependency internal moli CDP check (webSocketDebuggerUrl should point to 172.28.0.10)
-docker compose exec agent curl -sf [http://172.28.0.10:9222/json/version](http://172.28.0.10:9222/json/version) | jq .
-docker compose exec agent curl -sf [http://172.28.0.10:9222/status](http://172.28.0.10:9222/status) | jq .
+docker compose exec agent curl -sf http://172.28.0.10:9222/json/version | jq .
+docker compose exec agent curl -sf http://172.28.0.10:9222/status | jq .
 
 # 4. Smoke-test moli page rendering (write outputs only to /tmp or stdout under read-only rootfs)
-docker compose exec moli moli fetch --dump markdown --wait done [https://example.com](https://example.com)
+docker compose exec moli moli fetch --dump markdown --wait done https://example.com
+
+# 5. Verify read-only rootfs via inspect (a `touch /` test is meaningless because moli runs as uid 10001)
+docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' moli-browser   # expect: true
+
+# 6. Multica one-shot CLI (explicit entrypoint, never --entrypoint "")
+docker compose --profile multica run --rm --entrypoint multica multica-edge version
 ```
+
+> Full end-to-end coverage (all 4 images, `examples/moli-standalone`, `examples/moli-public` behind a real `caddy-docker-proxy`) runs in GitHub Actions via `.github/workflows/functional-tests.yml`. When changing any Dockerfile, entrypoint, Compose file, or example, update `tests/run-functional-tests.sh` and the README(s) (`README.md` + `README.zh-CN.md`) together, and only document behavior that the test suite verifies.
 
 ---
 
-## 4. CI/CD Maintenance Standards (`.github/workflows/build-images.yml`)
+## 4. CI/CD Maintenance Standards (`.github/workflows/`)
 
 * **Action Versions:** Pin to current major releases (`actions/checkout@v7`, `docker/setup-qemu-action@v4`, `docker/setup-buildx-action@v4`, `docker/login-action@v4`, `docker/build-push-action@v7`).
+* **Pre-Publish Test Gate:** `build-images.yml` calls `functional-tests.yml` as Stage 0 (`workflow_call`); every Stage 1 job `needs: [functional-tests]` and proceeds only on `success` or `skipped` (manual `skip_tests` emergency toggle). Do not remove this gate.
+* **Concurrency Groups:** `functional-tests.yml` must use `${{ github.workflow }}-functional-tests-${{ github.ref }}` so the push-triggered run and the `workflow_call` gate (where `github.workflow` is the caller's name) never cancel each other.
+* **Functional Test Runner:** Use the default Docker driver (no `setup-buildx-action`) so Compose-built images land in the local image store; keep `timeout-minutes` ≥ 75 to tolerate a `moli` source-build fallback.
 * **GHCR Repository Association:** Every `build-push-action` job must include `org.opencontainers.image.source` and `org.opencontainers.image.revision` labels so Stage 2 jobs (`multica`, `orca`) can pull the Stage 1 `agent` base image using `GITHUB_TOKEN` even in private repositories.
 * **Tagging Convention:**
   * `agent`: `core`, `full`, `latest` (alias of `full`), and `<preset>-YYYYMMDD-<run>`.

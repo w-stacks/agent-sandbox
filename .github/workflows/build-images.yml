@@ -59,6 +59,10 @@ on:
         description: "[custom] 安装 Pi Coding Agent（将内置私有 Node 24）"
         type: boolean
         default: false
+      skip_tests:
+        description: "跳过发布前功能测试门禁（默认 false，仅紧急情况开启）"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -73,10 +77,21 @@ env:
 
 jobs:
   # ============================================================================
+  # Stage 0: 发布前完整功能测试门禁（失败将阻断后续 GHCR 发布）
+  # ============================================================================
+  functional-tests:
+    if: github.event_name == 'schedule' || inputs.skip_tests != true
+    uses: ./.github/workflows/functional-tests.yml
+
+  # ============================================================================
   # Stage 1A: 独立无头 CDP 浏览器 (lexmount/moli)
   # ============================================================================
   build-moli:
-    if: github.event_name == 'schedule' || inputs.build_moli == true
+    needs: [functional-tests]
+    if: |
+      always() && !cancelled() &&
+      (needs.functional-tests.result == 'success' || needs.functional-tests.result == 'skipped') &&
+      (github.event_name == 'schedule' || inputs.build_moli == true)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -128,7 +143,11 @@ jobs:
   # Stage 1B: 底座镜像 - 预设矩阵 (agent:core & agent:full + latest)
   # ============================================================================
   build-agent-presets:
-    if: github.event_name == 'schedule' || inputs.mode == 'presets'
+    needs: [functional-tests]
+    if: |
+      always() && !cancelled() &&
+      (needs.functional-tests.result == 'success' || needs.functional-tests.result == 'skipped') &&
+      (github.event_name == 'schedule' || inputs.mode == 'presets')
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -212,7 +231,11 @@ jobs:
   # Stage 1C: 底座镜像 - 手动定制构建 (agent:<custom_tag>)
   # ============================================================================
   build-agent-custom:
-    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'custom'
+    needs: [functional-tests]
+    if: |
+      always() && !cancelled() &&
+      (needs.functional-tests.result == 'success' || needs.functional-tests.result == 'skipped') &&
+      github.event_name == 'workflow_dispatch' && inputs.mode == 'custom'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository

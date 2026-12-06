@@ -1,0 +1,39 @@
+services:
+  # 独立部署的 moli 无头浏览器（挂载至专用隔离网络 moli_net，供其他项目容器按需接入）
+  moli:
+    image: ${MOLI_IMAGE:-moli-browser:local}
+    container_name: ${MOLI_CONTAINER_NAME:-moli-standalone}
+    restart: unless-stopped
+    init: true
+    command: ["serve", "--host", "${MOLI_IP:-172.29.0.10}", "--port", "9222"]
+    networks:
+      moli_net:
+        ipv4_address: ${MOLI_IP:-172.29.0.10}
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,noexec,nosuid
+    shm_size: "512m"
+    deploy:
+      resources:
+        limits:
+          cpus: "${MOLI_CPUS:-1.0}"
+          memory: "${MOLI_MEMORY:-1G}"
+          pids: 256
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://${MOLI_IP:-172.29.0.10}:9222/json/version"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+networks:
+  moli_net:
+    name: ${MOLI_NETWORK_NAME:-moli_net}
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${MOLI_SUBNET:-172.29.0.0/24}

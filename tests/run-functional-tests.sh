@@ -1,0 +1,371 @@
+#!/usr/bin/env bash
+# End-to-end functional tests for agent-sandbox.
+# CI ONLY: this script overwrites .env, chowns ./data and tears down running stacks.
+set -euo pipefail
+
+if [ "${CI:-}" != "true" ]; then
+    echo "[ABORT] tests/run-functional-tests.sh is CI-only (it overwrites .env, chowns ./data and runs 'docker compose down -v')." >&2
+    echo "        Run it via GitHub Actions (.github/workflows/functional-tests.yml), or export CI=true at your own risk in a disposable environment." >&2
+    exit 2
+fi
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${ROOT_DIR}"
+
+CADDY_CONTAINER="ci-caddy-docker-proxy"
+CADDY_NETWORK="caddy_ext"
+MOLI_PUBLIC_TOKEN="ci-super-secret-token-12345"
+MOLI_PUBLIC_SITE="http://moli.localhost"
+CADDY_PORT="18080"
+PROXY_BASE="http://127.0.0.1:${CADDY_PORT}"
+
+log() {
+    printf '\n====================================================================\n[TEST] %s\n====================================================================\n' "$1"
+}
+
+fail() {
+    printf '[FAIL] %s\n' "$1" >&2
+    exit 1
+}
+
+wait_healthy() {
+    local container="$1"
+    local timeout="${2:-60}"
+    local elapsed=0
+    local status="unknown"
+    while [ "${elapsed}" -lt "${timeout}" ]; do
+        status="$(docker inspect -f '{{.State.Health.Status}}' "${container}" 2>/dev/null || echo "missing")"
+        if [ "${status}" = "healthy" ]; then
+            echo "[OK] ${container} is healthy"
+            return 0
+        fi
+        sleep 2
+        elapsed=$((elapsed + 2))
+    done
+    docker logs "${container}" || true
+    fail "${container} did not become healthy within ${timeout}s (last status: ${status})"
+}
+
+assert_readonly_rootfs() {
+    local container="$1"
+    test "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "${container}")" = "true" \
+        || fail "${container} must run with a read-only root filesystem"
+    echo "[OK] ${container} has read-only rootfs"
+}
+
+public_compose() {
+    MOLI_IMAGE=moli-browser:local \
+    CADDY_EXT_NETWORK="${CADDY_NETWORK}" \
+    MOLI_PUBLIC_SITE="${MOLI_PUBLIC_SITE}" \
+    MOLI_PUBLIC_TOKEN="${MOLI_PUBLIC_TOKEN}" \
+        docker compose -f examples/moli-public/docker-compose.yml "$@"
+}
+
+standalone_compose() {
+    local file="$1"
+    shift
+    MOLI_IMAGE=moli-browser:local docker compose -f "examples/moli-standalone/${file}" "$@"
+}
+
+cleanup() {
+    local exit_code=$?
+    set +e
+    if [ "${exit_code}" -ne 0 ]; then
+        echo "--- Diagnostic logs before cleanup ---"
+        docker compose --profile multica --profile orca ps -a
+        for c in moli-browser orca-remote-server moli-standalone moli-public "${CADDY_CONTAINER}"; do
+            echo "--- ${c} ---"
+            docker logs "${c}" 2>&1 | tail -n 50
+        done
+    fi
+    public_compose down -v --remove-orphans >/dev/null 2>&1
+    docker rm -f "${CADDY_CONTAINER}" >/dev/null 2>&1
+    docker network rm "${CADDY_NETWORK}" >/dev/null 2>&1
+    standalone_compose client-example.compose.yml down -v --remove-orphans >/dev/null 2>&1
+    standalone_compose docker-compose.yml down -v --remove-orphans >/dev/null 2>&1
+    docker compose --profile multica --profile orca down -v --remove-orphans >/dev/null 2>&1
+    exit "${exit_code}"
+}
+trap cleanup EXIT
+
+# ==============================================================================
+# Phase 1: Static & Syntax Validation
+# ==============================================================================
+log "Phase 1: Static & Syntax Validation"
+
+bash -n entrypoint.sh entrypoint-multica.sh entrypoint-orca.sh tests/run-functional-tests.sh
+
+# Generate a complete, deterministic CI .env (full preset) instead of appending duplicate keys
+cat > .env <<'EOF'
+CUSTOM_HOSTNAME=agent-dev-node01
+PUID=1000
+PGID=1000
+INSTALL_BUILD_TOOLS=false
+INSTALL_ANTIGRAVITY=true
+INSTALL_CLAUDE=true
+INSTALL_CODEX=true
+INSTALL_GOOSE=true
+INSTALL_PI=true
+MULTICA_SERVER_URL=https://api.multica.ai
+MULTICA_WORKSPACE_SLUG=
+ORCA_HOST_BIND=127.0.0.1
+ORCA_PORT=6768
+ORCA_PAIRING_ADDRESS=127.0.0.1
+ORCA_MOBILE_PAIRING=false
+AGENT_CPUS=2.0
+AGENT_MEMORY=4G
+MOLI_CPUS=1.0
+MOLI_MEMORY=1G
+CDP_URL=http://172.28.0.10:9222
+EOF
+
+docker compose --profile multica --profile orca config --quiet
+standalone_compose docker-compose.yml config --quiet
+standalone_compose client-example.compose.yml config --quiet
+public_compose config --quiet
+
+docker buildx build --check -f Dockerfile.agent .
+docker buildx build --check -f Dockerfile.moli .
+echo "[OK] Static & Compose syntax checks passed"
+
+# ==============================================================================
+# Phase 2: Prepare Persistent Directories & Build All 4 Images (full preset)
+# ==============================================================================
+log "Phase 2: Build All 4 Images (agent:full, multica, orca, moli)"
+
+mkdir -p data/workspace data/mise data/mise-cache \
+    data/state/gemini data/state/claude data/state/codex data/state/goose \
+    data/state/pi data/state/agents data/state/multica \
+    data/state/multica-workspaces data/state/orca
+sudo chown -R 1000:1000 data
+
+docker compose --profile multica --profile orca build
+echo "[OK] All 4 images built successfully"
+
+# ==============================================================================
+# Phase 3: Main Stack (agent + internal moli) Functional Tests
+# ==============================================================================
+log "Phase 3: Main Stack (agent + internal moli) Functional Tests"
+
+docker compose up -d agent moli
+wait_healthy moli-browser 60
+
+docker compose exec -T agent zsh -c '
+    set -euo pipefail
+    test "$(id -u)" = "1000"
+    test "$(id -g)" = "1000"
+    test "${SHELL}" = "/usr/bin/zsh"
+    test "$(cat /etc/hostname)" = "agent-dev-node01"
+    mise --version
+    echo "Checking Antigravity CLI & auto-generated settings.json..."
+    agy --version
+    test -f "${HOME}/.gemini/antigravity-cli/settings.json"
+    echo "Checking Claude Code CLI..."
+    claude --version
+    echo "Checking Codex CLI & symlink into mounted ~/.codex..."
+    test -L "${HOME}/.codex/packages"
+    codex --version
+    echo "Checking Goose CLI..."
+    goose --version
+    echo "Checking Pi CLI (isolated Node 24 runtime)..."
+    pi --version
+'
+echo "[OK] All 5 Coding Agent CLIs and runtime invariants verified"
+
+assert_readonly_rootfs moli-browser
+docker compose exec -T moli sh -c 'touch /tmp/rw-test-file && rm -f /tmp/rw-test-file'
+echo "[OK] moli /tmp tmpfs is writable"
+
+VERSION_JSON="$(docker compose exec -T agent curl -sf http://172.28.0.10:9222/json/version)"
+echo "${VERSION_JSON}" | jq .
+echo "${VERSION_JSON}" | jq -e '.webSocketDebuggerUrl | contains("172.28.0.10:9222")' >/dev/null \
+    || fail "webSocketDebuggerUrl does not point to 172.28.0.10:9222"
+docker compose exec -T agent curl -sf http://172.28.0.10:9222/status | jq . >/dev/null
+echo "[OK] Internal moli CDP endpoints verified from agent"
+
+# Smoke-test moli page rendering under read-only rootfs (retry to tolerate transient network issues)
+FETCH_OK=false
+for attempt in 1 2 3; do
+    if FETCH_OUT="$(docker compose exec -T moli moli fetch --dump markdown --wait done https://example.com 2>&1)" \
+        && printf '%s' "${FETCH_OUT}" | grep -qi "Example Domain"; then
+        FETCH_OK=true
+        break
+    fi
+    echo "[WARN] moli fetch attempt ${attempt} failed, retrying..."
+    sleep 5
+done
+test "${FETCH_OK}" = "true" || { echo "${FETCH_OUT:-}"; fail "moli fetch smoke test failed after 3 attempts"; }
+echo "[OK] moli fetch smoke test passed"
+
+# ==============================================================================
+# Phase 4: Multica Edge Functional Tests
+# ==============================================================================
+log "Phase 4: Multica Edge Functional Tests"
+
+# One-shot CLI via explicit entrypoint (the documented login method)
+docker compose --profile multica run --rm -T --entrypoint multica multica-edge version
+
+# entrypoint-multica.sh gates startup on `multica auth status`; ensure the subcommand exists
+AUTH_HELP="$(docker compose --profile multica run --rm -T --entrypoint multica multica-edge auth --help 2>&1 || true)"
+echo "${AUTH_HELP}"
+printf '%s' "${AUTH_HELP}" | grep -qw "status" \
+    || fail "'multica auth status' subcommand not found; entrypoint-multica.sh pre-flight check would be skipped"
+
+# Unauthenticated startup must print login guidance and exit non-zero (bounded by timeout)
+set +e
+MULTICA_OUT="$(timeout 120 docker compose --profile multica run --rm -T multica-edge 2>&1)"
+MULTICA_RC=$?
+set -e
+echo "${MULTICA_OUT}"
+[ "${MULTICA_RC}" -ne 124 ] || fail "Unauthenticated multica-edge hung instead of exiting"
+[ "${MULTICA_RC}" -ne 0 ] || fail "Unauthenticated multica-edge should exit non-zero"
+printf '%s' "${MULTICA_OUT}" | grep -q "Multica CLI is not authenticated" \
+    || fail "Unauthenticated multica-edge did not print expected login guidance"
+printf '%s' "${MULTICA_OUT}" | grep -q -- "--entrypoint multica multica-edge" \
+    || fail "Login guidance missing documented one-shot login command"
+echo "[OK] Multica unauthenticated startup guidance & one-shot CLI verified"
+
+# ==============================================================================
+# Phase 5: Orca Remote Server Functional Tests
+# ==============================================================================
+log "Phase 5: Orca Remote Server Functional Tests"
+
+docker compose --profile orca run --rm -T --entrypoint orca-ide orca-server --version
+
+docker compose --profile orca up -d orca-server
+ORCA_READY=false
+for _ in $(seq 1 30); do
+    if docker compose logs orca-server 2>&1 | grep -qiE "pair|listening|6768"; then
+        ORCA_READY=true
+        break
+    fi
+    sleep 1
+done
+docker compose logs orca-server | tail -n 20
+test "${ORCA_READY}" = "true" || fail "orca-server did not log startup/pairing output"
+test "$(docker inspect -f '{{.State.Running}}' orca-remote-server)" = "true" \
+    || fail "orca-remote-server is not running"
+echo "[OK] Orca Remote Server startup verified"
+
+# ==============================================================================
+# Phase 6: Standalone moli & Cross-Network Client (examples/moli-standalone/)
+# ==============================================================================
+log "Phase 6: Standalone moli & Cross-Network Client"
+
+standalone_compose docker-compose.yml up -d
+wait_healthy moli-standalone 60
+assert_readonly_rootfs moli-standalone
+
+CLIENT_JSON="$(standalone_compose client-example.compose.yml run --rm -T my-app)"
+echo "${CLIENT_JSON}" | jq .
+echo "${CLIENT_JSON}" | jq -e '.webSocketDebuggerUrl | contains("172.29.0.10:9222")' >/dev/null \
+    || fail "Standalone moli client did not receive expected 172.29.0.10:9222 endpoint"
+echo "[OK] Standalone moli and cross-network client verified"
+
+# ==============================================================================
+# Phase 7: Public moli + Real caddy-docker-proxy Auth & CSWSH (examples/moli-public/)
+# ==============================================================================
+log "Phase 7: Public moli + caddy-docker-proxy Reverse Proxy & Auth"
+
+docker network create "${CADDY_NETWORK}"
+docker run -d \
+    --name "${CADDY_CONTAINER}" \
+    --network "${CADDY_NETWORK}" \
+    -p "127.0.0.1:${CADDY_PORT}:80" \
+    -v /var/run/docker.sock:/var/run/docker.sock:ro \
+    lucaslorentz/caddy-docker-proxy:2.9-alpine
+
+# Healthy state also proves --block-private-networks / --http-max-* flags are accepted by moli
+public_compose up -d
+wait_healthy moli-public 60
+assert_readonly_rootfs moli-public
+
+MOLI_PUB_NETS="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' moli-public | xargs)"
+test "${MOLI_PUB_NETS}" = "${CADDY_NETWORK}" \
+    || fail "moli-public must only be attached to ${CADDY_NETWORK}, got: ${MOLI_PUB_NETS}"
+echo "[OK] moli-public is attached only to ${CADDY_NETWORK}"
+
+PROXY_READY=false
+CODE="none"
+for _ in $(seq 1 30); do
+    CODE="$(curl -s -o /dev/null -w '%{http_code}' \
+        -H "Host: moli.localhost" \
+        -H "Authorization: Bearer ${MOLI_PUBLIC_TOKEN}" \
+        "${PROXY_BASE}/json/version" || true)"
+    if [ "${CODE}" = "200" ]; then
+        PROXY_READY=true
+        break
+    fi
+    sleep 1
+done
+if [ "${PROXY_READY}" != "true" ]; then
+    docker exec "${CADDY_CONTAINER}" cat /config/caddy/Caddyfile.autosave 2>/dev/null || true
+    fail "caddy-docker-proxy did not become ready for moli.localhost (last HTTP ${CODE})"
+fi
+
+assert_http_code() {
+    local desc="$1"
+    local expected="$2"
+    shift 2
+    local actual
+    actual="$(curl -s -o /tmp/ci-resp.body -w '%{http_code}' "$@")"
+    if [ "${actual}" != "${expected}" ]; then
+        echo "Response body: $(cat /tmp/ci-resp.body)"
+        fail "${desc}: expected HTTP ${expected}, got HTTP ${actual}"
+    fi
+    echo "[OK] ${desc} -> HTTP ${actual}"
+}
+
+assert_http_code "No auth token" "401" \
+    -H "Host: moli.localhost" "${PROXY_BASE}/json/version"
+
+assert_http_code "Wrong Bearer token" "401" \
+    -H "Host: moli.localhost" -H "Authorization: Bearer wrong-token" "${PROXY_BASE}/json/version"
+
+assert_http_code "Wrong Query token" "401" \
+    -H "Host: moli.localhost" "${PROXY_BASE}/json/version?token=wrong-token"
+
+assert_http_code "Valid Bearer token + Origin header (CSWSH block)" "403" \
+    -H "Host: moli.localhost" -H "Origin: https://evil.example" \
+    -H "Authorization: Bearer ${MOLI_PUBLIC_TOKEN}" "${PROXY_BASE}/json/version"
+
+assert_http_code "Valid Query token + Origin header (CSWSH block)" "403" \
+    -H "Host: moli.localhost" -H "Origin: https://evil.example" \
+    "${PROXY_BASE}/json/version?token=${MOLI_PUBLIC_TOKEN}"
+
+assert_http_code "Valid Query token" "200" \
+    -H "Host: moli.localhost" "${PROXY_BASE}/json/version?token=${MOLI_PUBLIC_TOKEN}"
+jq -e '.webSocketDebuggerUrl | length > 0' /tmp/ci-resp.body >/dev/null \
+    || fail "Query auth response missing webSocketDebuggerUrl"
+
+assert_http_code "Valid Bearer token" "200" \
+    -H "Host: moli.localhost" -H "Authorization: Bearer ${MOLI_PUBLIC_TOKEN}" "${PROXY_BASE}/json/version"
+WS_URL="$(jq -r '.webSocketDebuggerUrl' /tmp/ci-resp.body)"
+WS_PATH="/${WS_URL#ws://*/}"
+echo "Upstream webSocketDebuggerUrl: ${WS_URL} -> rewritten path: ${WS_PATH}"
+
+# WebSocket upgrade through Caddy using the documented "rewrite host + ?token=" pattern
+ws_handshake() {
+    curl -s -i -N --http1.1 --max-time 5 \
+        -H "Host: moli.localhost" \
+        -H "Connection: Upgrade" \
+        -H "Upgrade: websocket" \
+        -H "Sec-WebSocket-Version: 13" \
+        -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
+        "$@" 2>/dev/null | head -n 1 || true
+}
+
+WS_STATUS="$(ws_handshake "${PROXY_BASE}${WS_PATH}?token=${MOLI_PUBLIC_TOKEN}")"
+echo "WebSocket (query token): ${WS_STATUS}"
+printf '%s' "${WS_STATUS}" | grep -q " 101" || fail "WebSocket upgrade with query token did not return 101"
+
+WS_STATUS="$(ws_handshake -H "Origin: https://evil.example" "${PROXY_BASE}${WS_PATH}?token=${MOLI_PUBLIC_TOKEN}")"
+echo "WebSocket (query token + Origin): ${WS_STATUS}"
+printf '%s' "${WS_STATUS}" | grep -q " 403" || fail "WebSocket upgrade with Origin header was not blocked with 403"
+
+WS_STATUS="$(ws_handshake "${PROXY_BASE}${WS_PATH}")"
+echo "WebSocket (no token): ${WS_STATUS}"
+printf '%s' "${WS_STATUS}" | grep -q " 401" || fail "WebSocket upgrade without token was not rejected with 401"
+echo "[OK] WebSocket upgrade auth & CSWSH checks passed"
+
+log "ALL FUNCTIONAL TESTS PASSED!"

@@ -1,0 +1,17 @@
+# 示例：其他 Compose 项目中的容器如何同时保留自身网络并接入独立的 moli_net
+services:
+  my-app:
+    image: curlimages/curl:8.12.1
+    command: ["sh", "-c", "curl -sf http://${MOLI_IP:-172.29.0.10}:9222/json/version"]
+    environment:
+      CDP_URL: "http://${MOLI_IP:-172.29.0.10}:9222"
+    networks:
+      - app_net
+      - moli_net
+
+networks:
+  app_net:
+    driver: bridge
+  moli_net:
+    name: ${MOLI_NETWORK_NAME:-moli_net}
+    external: true

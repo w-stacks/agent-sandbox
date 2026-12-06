@@ -1,0 +1,36 @@
+name: Functional Tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  # When invoked via workflow_call, github.workflow is the CALLER's name, so a push-triggered
+  # run and the build-images pre-publish gate never share (and cancel) the same group.
+  group: ${{ github.workflow }}-functional-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e-tests:
+    name: End-to-End Functional Tests (linux/amd64, full preset)
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Show Docker & Compose versions
+        run: |
+          docker version
+          docker compose version
+          docker buildx version
+
+      - name: Run full functional test suite
+        run: bash ./tests/run-functional-tests.sh

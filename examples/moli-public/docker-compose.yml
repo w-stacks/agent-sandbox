@@ -1,0 +1,64 @@
+services:
+  # 严格隔离的 DMZ 公网 moli 实例：
+  # - 仅接入外部反代网络 caddy_ext，严禁接入 agent_net 或内部业务网络
+  # - 启用 --block-private-networks 与连接数限流，防止 SSRF 与连接耗尽
+  # - 通过 caddy-docker-proxy 自动签发反代规则：拦截 Origin 头（防 CSWSH）、强制 Bearer/Query Token 认证、重写 Host 头适配 moli v1.1.28+
+  # - 注意：Caddyfile 中 handle 先于 respond 执行，因此 Origin 拦截必须作为第一个 handle，
+  #   否则携带合法 Token 的请求会先被反代，导致 Origin 拦截失效
+  moli-public:
+    image: ${MOLI_IMAGE:-moli-browser:local}
+    container_name: ${MOLI_PUBLIC_CONTAINER_NAME:-moli-public}
+    restart: unless-stopped
+    init: true
+    command:
+      - serve
+      - --host
+      - 0.0.0.0
+      - --port
+      - "9222"
+      - --block-private-networks
+      - --http-max-total-connections
+      - "${MOLI_MAX_TOTAL_CONN:-64}"
+      - --http-max-concurrent
+      - "${MOLI_MAX_CONCURRENT:-16}"
+    networks:
+      - caddy_ext
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,noexec,nosuid
+    shm_size: "512m"
+    deploy:
+      resources:
+        limits:
+          cpus: "${MOLI_CPUS:-1.0}"
+          memory: "${MOLI_MEMORY:-1G}"
+          pids: 256
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:9222/json/version"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    labels:
+      caddy: "${MOLI_PUBLIC_SITE:-moli.example.com}"
+      caddy.@has_origin.header: "Origin *"
+      caddy.@bearer_ok.header: 'Authorization "Bearer ${MOLI_PUBLIC_TOKEN:?MOLI_PUBLIC_TOKEN must be set}"'
+      caddy.@query_ok.query: "token=${MOLI_PUBLIC_TOKEN:?MOLI_PUBLIC_TOKEN must be set}"
+      caddy.0_handle: "@has_origin"
+      caddy.0_handle.respond: '"Forbidden: Origin header is not allowed" 403'
+      caddy.1_handle: "@bearer_ok"
+      caddy.1_handle.reverse_proxy: "{{upstreams 9222}}"
+      caddy.1_handle.reverse_proxy.header_up: "Host 127.0.0.1:9222"
+      caddy.2_handle: "@query_ok"
+      caddy.2_handle.reverse_proxy: "{{upstreams 9222}}"
+      caddy.2_handle.reverse_proxy.header_up: "Host 127.0.0.1:9222"
+      caddy.3_handle.respond: '"Unauthorized" 401'
+
+networks:
+  caddy_ext:
+    name: ${CADDY_EXT_NETWORK:-caddy_ext}
+    external: true

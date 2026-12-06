@@ -1,5 +1,7 @@
 # Agent Sandbox (Containerized Multi-Agent Workstation)
 
+English | [简体中文](./README.zh-CN.md)
+
 A non-root containerized AI Coding Agent workstation built on **Debian 13 (`trixie-slim`)**. It ships with `zsh` + `oh-my-zsh` (`random` theme), on-demand language runtime management via `mise`, and the standalone Rust headless CDP browser [`lexmount/moli`](https://github.com/lexmount/moli). Coding Agents are opt-in at build time, while **Multica Edge Runtime** and **Orca Remote Server** extend the base image through dedicated child images.
 
 ## Architecture Overview
@@ -71,7 +73,7 @@ docker compose exec agent zsh
 ```bash
 hostname                                       # Verify custom hostname
 echo $SHELL                                    # Should output /usr/bin/zsh
-curl -sf [http://172.28.0.10:9222/json/version](http://172.28.0.10:9222/json/version) | jq .  # Verify internal moli CDP endpoint
+curl -sf http://172.28.0.10:9222/json/version | jq .  # Verify internal moli CDP endpoint
 ```
 
 ---
@@ -116,22 +118,43 @@ pi                         # Pi Coding Agent (run /login inside the session)
 ### 3. Running Multica Edge Runtime (Sub-image)
 
 1. Configure `MULTICA_SERVER_URL` and `MULTICA_WORKSPACE_SLUG` in `.env`.
-2. Build or pull and start the service:
+2. Build or pull the image:
    ```bash
    # Local build (Compose automatically builds the agent base first via additional_contexts)
-   docker compose --profile multica up -d --build
-
-   # Or start only multica-edge without keeping an idle agent container running:
    docker compose --profile multica build agent multica-edge
-   docker compose --profile multica up -d multica-edge
+
+   # Or pull prebuilt GHCR images
+   docker compose --profile multica pull
    ```
-3. Authenticate (Personal Access Token recommended for headless containers):
+3. **First-time authentication (required before starting the daemon):**
+
+   > **Why first-time `up -d` fails:** `entrypoint-multica.sh` checks `multica --profile container auth status` before starting the foreground daemon. On a fresh `./data/state/multica` directory without credentials, the container prints login guidance, exits non-zero, and is restarted by `restart: unless-stopped`, so `docker compose exec multica-edge ...` cannot attach. Use one of the two methods below to authenticate first (use `--entrypoint multica` rather than `--entrypoint ""`, which some Compose versions treat as "unset" and fall back to the daemon entrypoint):
+
+   **Option A: One-shot login via `docker compose run` (Recommended)**
    ```bash
-   docker compose exec multica-edge multica --profile container login --token
-   docker compose exec multica-edge multica --profile container workspace switch <workspace-slug>
-   docker compose restart multica-edge
+   # 1. Authenticate with a Personal Access Token (overrides the daemon entrypoint with the multica binary)
+   docker compose --profile multica run --rm --entrypoint multica multica-edge \
+     --profile container login --token
+
+   # 2. Select your target workspace
+   docker compose --profile multica run --rm --entrypoint multica multica-edge \
+     --profile container workspace switch <workspace-slug>
+
+   # 3. Start the daemon in the background and check logs
+   docker compose --profile multica up -d multica-edge
    docker compose logs -f multica-edge
    ```
+
+   **Option B: Automated headless login via `/run/secrets/multica_pat`**
+
+   `entrypoint-multica.sh` automatically logs in and switches to `MULTICA_WORKSPACE_SLUG` if a Personal Access Token file is mounted at `/run/secrets/multica_pat` (read-only). For example, add a `docker-compose.override.yml`:
+   ```yaml
+   services:
+     multica-edge:
+       volumes:
+         - ./secrets/multica_pat:/run/secrets/multica_pat:ro
+   ```
+   Ensure `chmod 600 ./secrets/multica_pat` (readable by `PUID:PGID`), set `MULTICA_WORKSPACE_SLUG` in `.env`, then run `docker compose --profile multica up -d multica-edge`.
 
 > **Note:** `./data/state/multica` stores `daemon.id` and access tokens. Do not wipe it unless you intend to register a brand-new runtime node.
 
@@ -153,29 +176,190 @@ pi                         # Pi Coding Agent (run /login inside the session)
 
 ### 5. Using `moli` Headless Browser
 
-* **Internal Dev Access:** All containers in the stack reach `moli` via `$CDP_URL` (`http://172.28.0.10:9222`) for CDP, WebDriver Classic, and WebDriver BiDi. A fixed internal IP is used so `moli v1.1.28+` passes `Host` header validation and advertises a reachable `webSocketDebuggerUrl` across containers.
-* **Full Layout / Screenshots:** To enable real layout rendering and asset fetching, update the `moli` command in `docker-compose.yml`:
-  ```yaml
-  command: ["serve", "--host", "172.28.0.10", "--port", "9222", "--layout", "--resource"]
-  ```
-* **Public / External CDP Access (Isolated DMZ Pattern):** Do **not** expose the internal `moli` container directly to a reverse proxy network. Instead, deploy a separate `moli-public` Compose stack reusing the same `moli` image, attached exclusively to your `caddy-docker-proxy` network, with `--block-private-networks`, connection caps, `Origin`-header blocking, and Bearer Token authentication enforced at Caddy.
+#### 5.1 Built-in Internal Dev Access (Default Stack)
+
+All containers in the default stack reach `moli` via `$CDP_URL` (`http://172.28.0.10:9222`) for CDP, WebDriver Classic, and WebDriver BiDi. A fixed internal IP is used so `moli v1.1.28+` passes `Host` header validation and advertises a reachable `webSocketDebuggerUrl` across containers.
+
+To enable full layout rendering and asset fetching (e.g. screenshots), update the `moli` command in `docker-compose.yml`:
+```yaml
+command: ["serve", "--host", "172.28.0.10", "--port", "9222", "--layout", "--resource"]
+```
+
+#### 5.2 Standalone `moli` Deployment & Dedicated Network (Cross-Project Container Access)
+
+You can deploy `moli` as an independent Compose stack on its own dedicated bridge network (`moli_net`, fixed subnet `172.29.0.0/24`, fixed IP `172.29.0.10`) so containers from other Compose projects can share it without joining `agent_net`. Full runnable templates live in [`examples/moli-standalone/`](./examples/moli-standalone/).
+
+**1. Standalone `moli` (`examples/moli-standalone/docker-compose.yml`):**
+```yaml
+services:
+  moli:
+    image: ${MOLI_IMAGE:-moli-browser:local}
+    container_name: moli-standalone
+    restart: unless-stopped
+    init: true
+    command: ["serve", "--host", "172.29.0.10", "--port", "9222"]
+    networks:
+      moli_net:
+        ipv4_address: 172.29.0.10
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,noexec,nosuid
+    shm_size: "512m"
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://172.29.0.10:9222/json/version"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+networks:
+  moli_net:
+    name: moli_net
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.29.0.0/24
+```
+
+**2. Connecting a container from another network (`examples/moli-standalone/client-example.compose.yml`):**
+Attach the client service to both its own network (`app_net`) and the external `moli_net`, then connect via `http://172.29.0.10:9222`:
+```yaml
+services:
+  my-app:
+    image: curlimages/curl:8.12.1
+    command: ["sh", "-c", "curl -sf http://172.29.0.10:9222/json/version"]
+    environment:
+      CDP_URL: "http://172.29.0.10:9222"
+    networks:
+      - app_net
+      - moli_net
+
+networks:
+  app_net:
+    driver: bridge
+  moli_net:
+    name: moli_net
+    external: true
+```
+
+#### 5.3 Public / External CDP Exposure via `caddy-docker-proxy` with Authentication (Isolated DMZ Pattern)
+
+Do **not** attach the internal `moli` container to a reverse-proxy network. Instead, deploy a separate `moli-public` Compose stack reusing the same `moli` image, attached **only** to your external `caddy_ext` network. Full runnable templates live in [`examples/moli-public/`](./examples/moli-public/).
+
+Security controls enforced in [`examples/moli-public/docker-compose.yml`](./examples/moli-public/docker-compose.yml):
+- **Strict network isolation:** Attached only to `caddy_ext` (never `agent_net` or `moli_net`).
+- **SSRF & DoS protection:** Runs `moli serve` with `--block-private-networks`, `--http-max-total-connections`, and `--http-max-concurrent`.
+- **CSWSH mitigation:** Caddy rejects any request carrying an `Origin` header with `HTTP 403`.
+- **Token authentication:** Caddy requires either `Authorization: Bearer <token>` or `?token=<token>` (for CDP WebSocket clients that cannot set custom headers), returning `HTTP 401` otherwise.
+- **`moli v1.1.28+` Host header compatibility:** Caddy rewrites `header_up Host 127.0.0.1:9222` dynamically without hardcoding WebSocket UUIDs.
+
+> **Label ordering matters:** Caddy executes `handle` blocks before a top-level `respond`, so the `Origin` block must be the **first** `handle` (`0_handle`); otherwise authenticated requests are proxied before the `Origin` check runs. The snippet below is abbreviated from [`examples/moli-public/docker-compose.yml`](./examples/moli-public/docker-compose.yml), which is the authoritative, CI-tested version.
+
+```yaml
+services:
+  moli-public:
+    image: ${MOLI_IMAGE:-moli-browser:local}
+    container_name: moli-public
+    restart: unless-stopped
+    init: true
+    command:
+      - serve
+      - --host
+      - 0.0.0.0
+      - --port
+      - "9222"
+      - --block-private-networks
+      - --http-max-total-connections
+      - "${MOLI_MAX_TOTAL_CONN:-64}"
+      - --http-max-concurrent
+      - "${MOLI_MAX_CONCURRENT:-16}"
+    networks:
+      - caddy_ext
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,noexec,nosuid
+    shm_size: "512m"
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:9222/json/version"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    labels:
+      caddy: "${MOLI_PUBLIC_SITE:-moli.example.com}"
+      caddy.@has_origin.header: "Origin *"
+      caddy.@bearer_ok.header: 'Authorization "Bearer ${MOLI_PUBLIC_TOKEN:?MOLI_PUBLIC_TOKEN must be set}"'
+      caddy.@query_ok.query: "token=${MOLI_PUBLIC_TOKEN:?MOLI_PUBLIC_TOKEN must be set}"
+      caddy.0_handle: "@has_origin"
+      caddy.0_handle.respond: '"Forbidden: Origin header is not allowed" 403'
+      caddy.1_handle: "@bearer_ok"
+      caddy.1_handle.reverse_proxy: "{{upstreams 9222}}"
+      caddy.1_handle.reverse_proxy.header_up: "Host 127.0.0.1:9222"
+      caddy.2_handle: "@query_ok"
+      caddy.2_handle.reverse_proxy: "{{upstreams 9222}}"
+      caddy.2_handle.reverse_proxy.header_up: "Host 127.0.0.1:9222"
+      caddy.3_handle.respond: '"Unauthorized" 401'
+
+networks:
+  caddy_ext:
+    name: ${CADDY_EXT_NETWORK:-caddy_ext}
+    external: true
+```
+
+Quick verification after starting `examples/moli-public`:
+```bash
+# Bearer token authentication (expected: HTTP 200 JSON)
+curl -sf -H "Authorization: Bearer <your-token>" https://moli.example.com/json/version | jq .
+
+# Query token authentication (for WebSocket / CDP clients)
+curl -sf "https://moli.example.com/json/version?token=<your-token>" | jq .
+
+# Requests without token -> HTTP 401; requests with Origin header -> HTTP 403
+```
+
+**Connecting CDP clients:** Because Caddy rewrites the upstream `Host` to `127.0.0.1:9222`, the `webSocketDebuggerUrl` returned by `/json/version` is `ws://127.0.0.1:9222/devtools/browser/<uuid>`, which is not reachable from outside. Auto-discovery (Puppeteer `browserURL`, Playwright `connectOverCDP("https://...")`) therefore will not work. Instead, take the path from that URL and build the public endpoint yourself, then pass it as `browserWSEndpoint`:
+```bash
+WS_PATH=$(curl -sf -H "Authorization: Bearer <your-token>" https://moli.example.com/json/version \
+  | jq -r '.webSocketDebuggerUrl' | sed -E 's#^ws://[^/]+##')
+echo "wss://moli.example.com${WS_PATH}?token=<your-token>"
+```
+> **Token hygiene:** `?token=` values appear in Caddy access logs and are forwarded upstream. Use a dedicated random token (`openssl rand -hex 32`) and never reuse credentials from other systems.
 
 ---
 
-## GitHub Actions Automated & Manual Builds
+## GitHub Actions Automated Testing & Image Builds
 
-The workflow at `.github/workflows/build-images.yml` builds multi-architecture (`linux/amd64`, `linux/arm64`) images and publishes them to GHCR with OCI repository-link labels.
+### 1. End-to-End Functional Test Workflow (`.github/workflows/functional-tests.yml`)
 
-### 1. Scheduled Refreshes
-Every two days at `02:00 UTC`, a `no-cache` build publishes fresh rolling tags alongside dated tags (`YYYYMMDD-<run>`):
+Triggered automatically on every `push` to `main`, `pull_request`, manual `workflow_dispatch`, and as a **pre-publish gate** in `build-images.yml`. It builds all 4 images natively on `linux/amd64` (using the `full` agent preset) and executes [`tests/run-functional-tests.sh`](./tests/run-functional-tests.sh). The script is **CI-only** (it refuses to run unless `CI=true`, because it overwrites `.env`, chowns `./data`, and runs `docker compose down -v`). It verifies:
+- Shell script syntax, Compose config validation (root + `examples/moli-standalone` + `examples/moli-public`), and Dockerfile Buildx checks.
+- `agent` container: non-root `1000:1000`, `zsh`, `mise`, all 5 Coding Agent CLIs (`agy`, `claude`, `codex` symlink, `goose`, `pi` isolated Node 24), and auto-generated `agy` `settings.json`.
+- Internal `moli`: read-only rootfs (`HostConfig.ReadonlyRootfs`), writable `/tmp`, healthcheck, `/json/version` (`172.28.0.10:9222`), `/status`, and `moli fetch` rendering (with retries).
+- `multica-edge`: one-shot `docker compose run --entrypoint multica` CLI invocation, presence of the `auth status` subcommand used by the pre-flight check, and unauthenticated startup printing login guidance with a non-zero exit.
+- `orca-server`: `orca-ide --version` and live startup/pairing output.
+- Standalone `moli`: `examples/moli-standalone/` dedicated `moli_net` + cross-network client access.
+- Public `moli-public`: `examples/moli-public/` behind a live `lucaslorentz/caddy-docker-proxy` instance verifying read-only rootfs, strict `caddy_ext`-only network isolation, HTTP `401` (missing/wrong Bearer or Query token), `403` (`Origin` header with a valid token), `200` (valid Bearer & Query tokens), and WebSocket upgrades through Caddy (`101` with `?token=`, `403` with `Origin`, `401` without token).
+
+### 2. Automated & Manual Multi-Arch Builds (`.github/workflows/build-images.yml`)
+
+Before publishing multi-architecture (`linux/amd64`, `linux/arm64`) images to GHCR with OCI repository-link labels, the workflow runs `functional-tests.yml` as Stage 0 (any test failure blocks publication; an emergency `skip_tests` manual toggle is available for `workflow_dispatch`).
+
+**Scheduled Refreshes:** Every two days at `02:00 UTC`, a `no-cache` build publishes fresh rolling tags alongside dated tags (`YYYYMMDD-<run>`):
 - `ghcr.io/<owner>/<repo>/agent:core` (Antigravity + Claude + Codex)
 - `ghcr.io/<owner>/<repo>/agent:full` & `ghcr.io/<owner>/<repo>/agent:latest` (all 5 Coding Agents)
 - `ghcr.io/<owner>/<repo>/multica:latest` (inherits from `agent:full`)
 - `ghcr.io/<owner>/<repo>/orca:latest` (inherits from `agent:full`)
 - `ghcr.io/<owner>/<repo>/moli:latest` (latest Rust headless browser)
 
-### 2. Manual On-Demand Builds
-Navigate to **Actions -> Build & Publish Agent Images -> Run workflow**:
+**Manual On-Demand Builds:** Navigate to **Actions -> Build & Publish Agent Images -> Run workflow**:
 - **`mode: presets`**: Refreshes the preset matrix; optionally toggle `build_moli`, `build_multica`, and `build_orca`.
 - **`mode: custom`**: Pick any combination of Coding Agents and specify `custom_tag`; enabled `multica` / `orca` jobs automatically inherit `agent:<custom_tag>` and publish matching `<custom_tag>` and `<custom_tag>-YYYYMMDD-<run>` tags.
 
