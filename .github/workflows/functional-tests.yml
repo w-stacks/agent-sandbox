@@ -66,8 +66,8 @@ jobs:
           fi
           grep "^$(id -un):" /etc/subuid /etc/subgid
 
-          # Ensure dockerd-rootless.sh is available (apt package or official static extras tarball)
-          if ! command -v dockerd-rootless.sh >/dev/null 2>&1; then
+          # Ensure dockerd-rootless.sh / dockerd-rootless-setuptool.sh are available (apt package or official static extras tarball)
+          if ! command -v dockerd-rootless-setuptool.sh >/dev/null 2>&1; then
             if ! sudo apt-get install -y --no-install-recommends docker-ce-rootless-extras; then
               mkdir -p "${HOME}/bin"
               curl -fsSL "https://download.docker.com/linux/static/stable/x86_64/docker-rootless-extras-${DOCKER_VER}.tgz" \
@@ -77,15 +77,35 @@ jobs:
             fi
           fi
 
-          # Start rootless dockerd directly (avoids systemd --user D-Bus issues in headless CI)
-          ROOTLESS_RUN="/tmp/docker-rootless-run"
-          mkdir -p "${ROOTLESS_RUN}"
-          chmod 700 "${ROOTLESS_RUN}"
-          export XDG_RUNTIME_DIR="${ROOTLESS_RUN}"
-          nohup dockerd-rootless.sh > /tmp/dockerd-rootless.log 2>&1 < /dev/null &
+          # Mirror the documented production setup: systemd user session (linger) + cgroup v2 controller
+          # delegation, so rootless dockerd can use the systemd cgroup driver and enforce cpus/memory/pids limits.
+          # (Starting dockerd outside a user session fails with "requires interactive authentication" when
+          #  runc asks systemd for a transient scope.)
+          sudo mkdir -p /etc/systemd/system/user@.service.d
+          printf '[Service]\nDelegate=cpu cpuset io memory pids\n' \
+            | sudo tee /etc/systemd/system/user@.service.d/delegate.conf
+          sudo systemctl daemon-reload
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl restart "user@$(id -u).service"
 
-          DOCKER_SOCK="unix://${ROOTLESS_RUN}/docker.sock"
-          echo "XDG_RUNTIME_DIR=${ROOTLESS_RUN}" >> "${GITHUB_ENV}"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+          for _ in $(seq 1 30); do
+            [ -S "${XDG_RUNTIME_DIR}/bus" ] && break
+            sleep 1
+          done
+          test -S "${XDG_RUNTIME_DIR}/bus"
+          systemctl --user show-environment >/dev/null
+
+          echo "--- delegated cgroup controllers for user@$(id -u).service ---"
+          cat "/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers"
+
+          # --force: the rootful daemon is stopped but its packages/socket unit are still installed
+          dockerd-rootless-setuptool.sh install --force
+
+          DOCKER_SOCK="unix://${XDG_RUNTIME_DIR}/docker.sock"
+          echo "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR}" >> "${GITHUB_ENV}"
+          echo "DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS}" >> "${GITHUB_ENV}"
           echo "DOCKER_HOST=${DOCKER_SOCK}" >> "${GITHUB_ENV}"
 
           for _ in $(seq 1 30); do
@@ -96,17 +116,19 @@ jobs:
           done
 
           if ! DOCKER_HOST="${DOCKER_SOCK}" docker info >/dev/null 2>&1; then
-            cat /tmp/dockerd-rootless.log || true
+            journalctl --user -u docker.service --no-pager -n 100 || true
             exit 1
           fi
           DOCKER_HOST="${DOCKER_SOCK}" docker version
           DOCKER_HOST="${DOCKER_SOCK}" docker compose version
-          DOCKER_HOST="${DOCKER_SOCK}" docker info --format 'SecurityOptions: {{.SecurityOptions}}'
+          DOCKER_HOST="${DOCKER_SOCK}" docker info --format 'SecurityOptions: {{.SecurityOptions}} CgroupDriver: {{.CgroupDriver}} CgroupVersion: {{.CgroupVersion}}'
           DOCKER_HOST="${DOCKER_SOCK}" docker info --format '{{.SecurityOptions}}' | grep -q "rootless"
+          # Print daemon warnings (e.g. missing cpu/memory limit support) for visibility
+          DOCKER_HOST="${DOCKER_SOCK}" docker info 2>&1 | grep -i warning || true
 
       - name: Run Rootless Docker functional test suite
         run: bash ./tests/run-rootless-tests.sh
 
       - name: Dump rootless dockerd log on failure
         if: failure()
-        run: tail -n 100 /tmp/dockerd-rootless.log || true
+        run: journalctl --user -u docker.service --no-pager -n 150 || true

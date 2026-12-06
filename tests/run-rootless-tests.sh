@@ -187,6 +187,17 @@ for _ in $(seq 1 45); do
 done
 test "${MOLI_READY}" = "true" || fail "Distroless moli did not become reachable from agent under Rootless Docker"
 
+# Resource limits (deploy.resources.limits) must actually be enforced under Rootless Docker
+# (requires cgroup v2 controller delegation to the user session; see workflow setup step)
+CG_LIMITS="$(rc_compose exec -T agent sh -c 'echo "memory.max=$(cat /sys/fs/cgroup/memory.max)"; echo "cpu.max=$(cat /sys/fs/cgroup/cpu.max)"' 2>&1 || true)"
+echo "${CG_LIMITS}"
+summary_block "agent cgroup limits under Rootless Docker (AGENT_MEMORY=4G, AGENT_CPUS=2.0)" "${CG_LIMITS}"
+printf '%s' "${CG_LIMITS}" | grep -q "^memory.max=4294967296$" \
+    || fail "AGENT_MEMORY=4G is not enforced under Rootless Docker (expected memory.max=4294967296)"
+printf '%s' "${CG_LIMITS}" | grep -q "^cpu.max=200000 100000$" \
+    || fail "AGENT_CPUS=2.0 is not enforced under Rootless Docker (expected cpu.max=200000 100000)"
+echo "[OK] cpus/memory limits are enforced under Rootless Docker"
+
 # Verify Distroless moli invariants
 test "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' moli-browser)" = "true" \
     || fail "moli-browser must have read-only rootfs"
