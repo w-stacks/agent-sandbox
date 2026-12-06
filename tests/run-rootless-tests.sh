@@ -34,7 +34,10 @@ summary() {
 }
 
 summary_block() {
-    summary "" "<details open><summary>${1}</summary>" "" '```text' "${2}" '```' "</details>" ""
+    # Drop docker compose build/progress noise (compose run may re-check cached builds) from summary blocks
+    local body
+    body="$(printf '%s\n' "${2}" | grep -vE '^ *(Image|Container|Network|Volume) |^#[0-9]+ |^$' || true)"
+    summary "" "<details open><summary>${1}</summary>" "" '```text' "${body}" '```' "</details>" ""
 }
 
 rc_compose() {
