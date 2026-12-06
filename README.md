@@ -2,18 +2,20 @@
 
 English | [简体中文](./README.zh-CN.md)
 
-A non-root containerized AI Coding Agent workstation built on **Debian 13 (`trixie-slim`)**. It ships with `zsh` + `oh-my-zsh` (`random` theme), on-demand language runtime management via `mise`, and the standalone Rust headless CDP browser [`lexmount/moli`](https://github.com/lexmount/moli). Coding Agents are opt-in at build time, while **Multica Edge Runtime** and **Orca Remote Server** extend the base image through dedicated child images.
+A non-root containerized AI Coding Agent workstation built on **Debian 13 (`trixie-slim`)**. It ships with `zsh` + `oh-my-zsh` (`random` theme), on-demand language runtime management via `mise`, the standalone Rust headless CDP browser [`lexmount/moli`](https://github.com/lexmount/moli), and the standalone Elixir/OTP E2EE WebSocket relay [`getpaseo/paseo-relay`](https://github.com/getpaseo/paseo-relay). Coding Agents are opt-in at build time, while **Multica Edge Runtime**, **Orca Remote Server**, and **Paseo Server** extend the base image through dedicated child images.
 
 ## Architecture Overview
 
-The project follows a decoupled **4-image architecture ("Unified Agent Base + Dedicated Orchestrator Sub-images + Standalone Browser")**:
+The project follows a decoupled **6-image architecture ("Unified Agent Base + Dedicated Orchestrator Sub-images + Standalone Browser & Relay")**:
 
 | Compose Service | Dockerfile | Inherits From | Description | Activation |
 | :--- | :--- | :--- | :--- | :--- |
 | `agent` | `Dockerfile.agent` | `debian:trixie-slim` | Interactive `zsh` workstation with `mise` and opt-in Coding Agents | Default |
 | `multica-edge` | `Dockerfile.multica` | `agent` | Runs the Multica edge daemon in the foreground as PID 1 | `--profile multica` |
 | `orca-server` | `Dockerfile.orca` | `agent` | Runs `orca-ide serve` in headless remote server mode | `--profile orca` |
+| `paseo-server` | `Dockerfile.paseo` | `agent` | Runs the Paseo daemon & bundled Web UI (`0.0.0.0:6767`) with an isolated Node 22 runtime | `--profile paseo` |
 | `moli` | `Dockerfile.moli` | `gcr.io/distroless/cc-debian13:nonroot` | Private Rust CDP / WebDriver browser on Google Distroless (UID `65532`, no shell / package manager, read-only rootfs, internal fixed IP `http://172.28.0.10:9222`) | Starts automatically |
+| `paseo-relay` | `Dockerfile.paseo-relay` | `debian:trixie-slim` | Standalone Elixir/OTP E2EE WebSocket relay (UID `10001`, non-distributed, read-only rootfs, isolated `paseo_relay_net`) | `--profile paseo-relay` |
 
 ### Base Image Build Switches (`Dockerfile.agent`)
 
@@ -26,7 +28,7 @@ The project follows a decoupled **4-image architecture ("Unified Agent Base + De
 | `INSTALL_PI` | Pi (`earendil-works/pi`, isolated Node 24) | `pi` | `./data/state/pi` |
 | `INSTALL_BUILD_TOOLS` | Optional C/C++ toolchain (`build-essential`) | — | — |
 
-> **Additional persistent directories:** Shared global agent skills (`npx skills -g`) persist in `./data/state/agents`; `multica-edge` uses `./data/state/multica` and `./data/state/multica-workspaces`; `orca-server` uses `./data/state/orca`.
+> **Additional persistent directories:** Shared global agent skills (`npx skills -g`) persist in `./data/state/agents`; `multica-edge` uses `./data/state/multica` and `./data/state/multica-workspaces`; `orca-server` uses `./data/state/orca`; `paseo-server` uses `./data/state/paseo`.
 
 ---
 
@@ -40,16 +42,16 @@ cp .env.example .env
 # Pre-create host directories and match ownership to PUID:PGID (default 1000:1000)
 # (Rootful Docker only. On Rootless Docker, skip the chown and see "Running on Rootless Docker" below.)
 mkdir -p data/workspace data/mise data/mise-cache \
-  data/state/{gemini,claude,codex,goose,pi,agents,multica,multica-workspaces,orca}
+  data/state/{gemini,claude,codex,goose,pi,agents,multica,multica-workspaces,orca,paseo}
 sudo chown -R 1000:1000 data
 ```
 
 Edit `.env`:
 - Set `CUSTOM_HOSTNAME` to customize the container OS hostname.
 - Set `PUID` / `PGID` to match your host user (`id -u` / `id -g`) when building locally; keep `1000:1000` if pulling prebuilt GHCR images.
-- Adjust `AGENT_CPUS` / `AGENT_MEMORY` / `MOLI_CPUS` / `MOLI_MEMORY` if needed for your host capacity.
-- **Local builds:** Leave `AGENT_IMAGE`, `MULTICA_IMAGE`, `ORCA_IMAGE`, and `MOLI_IMAGE` commented out (defaults to `*:local`), and toggle the `INSTALL_*` flags as needed.
-- **Prebuilt GHCR images:** Uncomment the 4 `*_IMAGE` variables and point them to your `ghcr.io/<owner>/<repo>/...` tags.
+- Adjust `AGENT_CPUS` / `AGENT_MEMORY` / `MOLI_CPUS` / `MOLI_MEMORY` / `PASEO_RELAY_CPUS` / `PASEO_RELAY_MEMORY` if needed for your host capacity.
+- **Local builds:** Leave `AGENT_IMAGE`, `MULTICA_IMAGE`, `ORCA_IMAGE`, `PASEO_IMAGE`, `MOLI_IMAGE`, and `PASEO_RELAY_IMAGE` commented out (defaults to `*:local`), and toggle the `INSTALL_*` flags as needed.
+- **Prebuilt GHCR images:** Uncomment the 6 `*_IMAGE` variables and point them to your `ghcr.io/<owner>/<repo>/...` tags.
 
 ### 2. Start the Default Workstation
 
@@ -83,7 +85,7 @@ curl -sf http://172.28.0.10:9222/json/version | jq .  # Verify internal moli CDP
 
 ## Running on Rootless Docker
 
-On [Rootless Docker](https://docs.docker.com/engine/security/rootless/), container UID `1000` maps to a host *subordinate* UID (e.g. `100999`), so files written to `./data` are not owned by your host user and cannot be edited on the host without `sudo`. Container UID `0`, however, maps to **your own host user**. [`docker-compose.rootless.yml`](./docker-compose.rootless.yml) uses this: it runs `agent`, `multica-edge`, and `orca-server` as `user: "0:0"` (with `HOME=/home/agent`, `cap_drop: [ALL]` and `no-new-privileges` still in effect). The same images are used for rootful and rootless Docker.
+On [Rootless Docker](https://docs.docker.com/engine/security/rootless/), container UID `1000` maps to a host *subordinate* UID (e.g. `100999`), so files written to `./data` are not owned by your host user and cannot be edited on the host without `sudo`. Container UID `0`, however, maps to **your own host user**. [`docker-compose.rootless.yml`](./docker-compose.rootless.yml) uses this: it runs `agent`, `multica-edge`, `orca-server`, and `paseo-server` as `user: "0:0"` (with `HOME=/home/agent`, `cap_drop: [ALL]` and `no-new-privileges` still in effect). The same images are used for rootful and rootless Docker.
 
 ### 1. Start the stack
 
@@ -91,17 +93,19 @@ On [Rootless Docker](https://docs.docker.com/engine/security/rootless/), contain
 cp .env.example .env
 # No sudo chown: the directories must stay owned by your host user
 mkdir -p data/workspace data/mise data/mise-cache \
-  data/state/{gemini,claude,codex,goose,pi,agents,multica,multica-workspaces,orca}
+  data/state/{gemini,claude,codex,goose,pi,agents,multica,multica-workspaces,orca,paseo}
 
 docker compose -f docker-compose.yml -f docker-compose.rootless.yml up -d --build
 docker compose -f docker-compose.yml -f docker-compose.rootless.yml exec agent zsh
 
-# Optional sub-images
+# Optional sub-images & local relay
 docker compose -f docker-compose.yml -f docker-compose.rootless.yml --profile multica up -d
 docker compose -f docker-compose.yml -f docker-compose.rootless.yml --profile orca up -d
+docker compose -f docker-compose.yml -f docker-compose.rootless.yml --profile paseo up -d
+docker compose -f docker-compose.yml -f docker-compose.rootless.yml --profile paseo-relay up -d
 ```
 
-Verified in CI under a real Rootless Docker daemon: files created in the container are owned by the host user (and vice versa), the host can edit, `git status`/commit, and delete them without `sudo`, and `zsh`/`oh-my-zsh`, `mise`, all 5 Coding Agent CLIs, the Distroless `moli` (no override needed), `orca-server`, and `multica-edge` (up to its login check; an authenticated daemon was not run in CI) work as namespaced UID `0`.
+Verified in CI under a real Rootless Docker daemon: files created in the container are owned by the host user (and vice versa), the host can edit, `git status`/commit, and delete them without `sudo`, and `zsh`/`oh-my-zsh`, `mise`, all 5 Coding Agent CLIs, the Distroless `moli` and `paseo-relay` (no override needed), `orca-server`, `paseo-server` (including host-readable auto-generated `.generated-password`), and `multica-edge` (up to its login check; an authenticated daemon was not run in CI) work as namespaced UID `0`.
 
 ### 2. Migrate existing data (if you previously ran without the override)
 
@@ -116,7 +120,7 @@ The script runs a throwaway `busybox` container on the rootless daemon that exec
 
 ### 3. Built-in safety checks
 
-- **Rootful misuse guard:** If `docker-compose.rootless.yml` is used on a rootful daemon, `entrypoint.sh` sees that container UID `0` maps to host root (`/proc/self/uid_map`) and refuses to start `agent`, `multica-edge`, and `orca-server`. One-shot commands that override the entrypoint (`--entrypoint multica`, `--entrypoint orca-ide`) bypass this guard, so never combine them with the rootless override on a rootful daemon.
+- **Rootful misuse guard:** If `docker-compose.rootless.yml` is used on a rootful daemon, `entrypoint.sh` sees that container UID `0` maps to host root (`/proc/self/uid_map`) and refuses to start `agent`, `multica-edge`, `orca-server`, and `paseo-server`. One-shot commands that override the entrypoint (`--entrypoint multica`, `--entrypoint orca-ide`, `--entrypoint paseo`) bypass this guard, so never combine them with the rootless override on a rootful daemon.
 - **Missing override warning:** On Rootless Docker without the override, the container prints `[agent-sandbox] WARN: Running as UID 1000 inside a user namespace ...` with the correct command.
 - **Ownership warning:** At startup, bind-mounted state directories that are not writable or contain files not owned by the current UID produce a warning with the matching fix (rootless: migration script; rootful: `sudo chown`).
 
@@ -139,7 +143,7 @@ With this setup CI reads `memory.max=4294967296` and `cpu.max=200000 100000` ins
 ### 5. Claude Code as namespaced UID 0
 
 - Claude Code refuses `--dangerously-skip-permissions` / `bypassPermissions` when running as UID `0` (`cannot be used with root/sudo privileges`), even though UID `0` here is your unprivileged host user. Interactive use with per-action permission prompts is unaffected.
-- Setting `IS_SANDBOX=1` in `.env` (commented out by default in [`.env.example`](./.env.example)) lifts this restriction; CI verifies both behaviors in `agent` and `multica-edge`. This is not an officially documented Claude Code switch and may stop working in future releases. When enabled, agents act on `/workspace` and `./data/state/*` without per-action confirmation; the entrypoint prints an `[agent-sandbox] NOTICE` when it is active.
+- Setting `IS_SANDBOX=1` in `.env` (commented out by default in [`.env.example`](./.env.example)) lifts this restriction; CI verifies both behaviors in `agent`, `multica-edge`, and `paseo-server`. This is not an officially documented Claude Code switch and may stop working in future releases. When enabled, agents act on `/workspace` and `./data/state/*` without per-action confirmation; the entrypoint prints an `[agent-sandbox] NOTICE` when it is active.
 - **`multica-edge` needs `IS_SANDBOX=1` on Rootless Docker** to run Claude Code tasks: the `multica` binary contains the `bypassPermissions` / `--dangerously-skip-permissions` flags and its own hint `Claude Code refuses bypassPermissions under root/sudo privileges ... or set IS_SANDBOX=1`. (This comes from inspecting the binary; a real task was not run in CI. To see the actual arguments, run `docker compose exec multica-edge ps -eo args | grep claude` while a task is running.)
 - The override sets `DISABLE_AUTOUPDATER=1`: Claude Code lives under image paths owned by UID `1000` that UID `0` cannot write, so upgrade it by pulling/rebuilding the image.
 
@@ -245,7 +249,51 @@ pi                         # Pi Coding Agent (run /login inside the session)
    ```
 3. Paste the pairing link into Orca Desktop (`Settings -> Remote Orca Servers -> Add server`).
 
-### 5. Using `moli` Headless Browser
+### 5. Running Paseo Server & Paseo Relay
+
+#### 5.1 Paseo Server (`--profile paseo`)
+
+`paseo-server` inherits from `agent` and installs a pinned npm release of `@getpaseo/cli` (which bundles `@getpaseo/server`, prebuilt `node-pty`, and the self-hosted Web UI) into an isolated Node 22 runtime under `~/.local/share/paseo-runtime`, leaving your workspace `PATH` and `mise` shims untouched.
+
+1. Start `paseo-server` (bound to `127.0.0.1:6767` by default; `PASEO_RELAY_ENABLED=false` by default so it does not silently connect to `relay.paseo.sh`):
+   ```bash
+   docker compose --profile paseo up -d --build
+   ```
+2. **Authentication (fail-closed by default):**
+   - If you set `PASEO_PASSWORD` in `.env` or mount `/run/secrets/paseo_password`, that password is used.
+   - If neither is provided, `entrypoint-paseo.sh` generates a 32-byte random base64url password on first boot, persists it to `./data/state/paseo/.generated-password` (mode `0600`), and logs only the file path (never the plaintext password).
+   - Access the bundled Web UI at `http://127.0.0.1:6767` (or over an SSH tunnel / Tailscale IP) and verify with `curl -sf http://127.0.0.1:6767/api/health`.
+   - One-shot CLI example: `docker compose --profile paseo run --rm --no-deps --entrypoint paseo paseo-server --version`.
+
+> **Rootless Docker:** Paseo invokes Claude Code via `@anthropic-ai/claude-agent-sdk`, so if you run Claude agents in bypass-permissions mode under `docker-compose.rootless.yml`, set `IS_SANDBOX=1` in `.env`.
+
+#### 5.2 Local / Intranet Paseo Relay (`--profile paseo-relay`)
+
+For local/LAN testing, `docker-compose.yml` provides an optional `paseo-relay` service on its own isolated bridge network (`paseo_relay_net`, `172.31.0.0/24` — never attached to `agent_net`). It runs as non-root UID `10001` with `read_only: true`, `/tmp` `tmpfs`, `RELEASE_DISTRIBUTION=none` (no `epmd` port `4369`), and no `COOKIE` file in the image.
+
+```bash
+# Start local relay (bound to 127.0.0.1:4000)
+docker compose --profile paseo-relay up -d --build
+curl -sf http://127.0.0.1:4000/health   # {"status":"ok"}
+curl -sf http://127.0.0.1:4000/ready    # {"status":"ready"}
+```
+
+To connect `paseo-server` to the local relay, set in `.env`:
+```dotenv
+PASEO_RELAY_ENABLED=true
+PASEO_RELAY_ENDPOINT=paseo-relay:4000
+PASEO_RELAY_USE_TLS=false
+# Set PASEO_RELAY_PUBLIC_ENDPOINT to the address your mobile/desktop clients reach (embedded in pairing QR codes)
+```
+
+#### 5.3 Public Paseo Relay via `caddy-docker-proxy` (Isolated DMZ Pattern)
+
+For public internet remote access, deploy [`examples/paseo-relay/`](./examples/paseo-relay/) as a standalone Compose stack attached **only** to `caddy_ext` (never `agent_net`, `moli_net`, or `paseo_relay_net`):
+- Caddy's `0_handle` blocks `/metrics` (`HTTP 403`) so operational telemetry is not exposed.
+- Caddy's `1_handle` proxies `/ws`, `/health`, and `/ready` over HTTPS/WSS while stripping client-supplied `x-paseo-rerouted` and `x-reroute-target` headers (`Origin` is allowed because browser Web clients require it and payloads are E2EE).
+- `paseo-relay` does not authenticate callers; rely on container CPU/memory limits and `PASEO_RELAY_ACCEPTORS` / `PASEO_RELAY_CONNECTIONS_PER_ACCEPTOR` / `PASEO_RELAY_INGRESS_BUDGET_BYTES` to cap resource use.
+
+### 6. Using `moli` Headless Browser
 
 #### 5.1 Built-in Internal Dev Access (Default Stack)
 
@@ -402,42 +450,46 @@ echo "wss://moli.example.com${WS_PATH}?token=<your-token>"
 
 ### 1. End-to-End Functional Test Workflow (`.github/workflows/functional-tests.yml`)
 
-Triggered automatically on every `push` to `main`, `pull_request`, manual `workflow_dispatch`, and as a **pre-publish gate** in `build-images.yml`. It runs two jobs on `linux/amd64` (both build all 4 images with the `full` agent preset); key results are also written to each job's **Summary** page. Both scripts are **CI-only** (they refuse to run unless `CI=true`, because they overwrite `.env`, chown `./data`, and run `docker compose down -v`).
+Triggered automatically on every `push` to `main`, `pull_request`, manual `workflow_dispatch`, and as a **pre-publish gate** in `build-images.yml`. It runs two jobs on `linux/amd64` (both build all 6 images with the `full` agent preset); key results are also written to each job's **Summary** page. Both scripts are **CI-only** (they refuse to run unless `CI=true`, because they overwrite `.env`, chown `./data`, and run `docker compose down -v`).
 
 **Rootful job** — [`tests/run-functional-tests.sh`](./tests/run-functional-tests.sh) verifies:
-- Shell/Python syntax, Compose config validation (root, root + `docker-compose.rootless.yml`, `examples/moli-standalone`, `examples/moli-public`), and Dockerfile Buildx checks.
-- The rootless permission-fix image layers stay small (< 50 MB, no `~/.local` copy-up).
+- Shell/Python syntax, Compose config validation (root, root + `docker-compose.rootless.yml`, `examples/moli-standalone`, `examples/moli-public`, `examples/paseo-relay`), and Dockerfile Buildx checks.
+- The rootless permission-fix image layers stay small (< 50 MB, no `~/.local` copy-up) across `agent`, `multica`, and `paseo`.
 - `agent` container: non-root `1000:1000`, `zsh`, `mise`, all 5 Coding Agent CLIs (`agy`, `claude`, `codex` symlink, `goose`, `pi` isolated Node 24), auto-generated `agy` `settings.json`, no `[agent-sandbox] WARN` messages, and Claude Code's root restriction not triggered for UID `1000`.
 - Internal Distroless `moli`: UID `65532`/`nonroot`, no `/bin/sh`, read-only rootfs with `/tmp` tmpfs, `/json/version` (`172.28.0.10:9222`), `/status`, and `moli fetch` rendering of a local HTTP fixture on `agent_net` (no external site dependency).
 - `multica-edge`: one-shot `docker compose run --entrypoint multica` CLI invocation, presence of the `auth status` subcommand, unauthenticated startup printing login guidance with a non-zero exit, and an informational scan of the `multica` binary for Claude permission flags.
 - `orca-server`: `orca-ide --version` and live startup/pairing output.
+- `paseo-server` & local `paseo-relay`: one-shot `paseo --version`, private Node `PATH` isolation, `/api/health`, Web UI HTML, auto-generated `0600` `.generated-password` (never logged in plaintext), `/api/status` `401` vs `200` Bearer auth and `PASEO_PASSWORD` override precedence, `PASEO_RELAY_ENABLED=false` default, `paseo-relay` non-root UID `10001` / read-only rootfs / no `COOKIE` / no `epmd` port `4369` / `/health` & `/ready` & `/metrics`, strict `paseo_relay_net` isolation (cannot reach `172.28.0.10:9222`, unresolvable from `agent`), and a live `paseo-server` → `paseo-relay` WebSocket handshake (`paseo_relay_active_websockets >= 1`).
 - Standalone `moli`: `examples/moli-standalone/` dedicated `moli_net` + cross-network client access (Distroless checks as above).
 - Public `moli-public`: `examples/moli-public/` behind a live `lucaslorentz/caddy-docker-proxy` instance verifying read-only rootfs, strict `caddy_ext`-only network isolation, HTTP `401` (missing/wrong Bearer or Query token), `403` (`Origin` header with a valid token), `200` (valid Bearer & Query tokens), and WebSocket upgrades through Caddy (`101` with `?token=`, `403` with `Origin`, `401` without token).
+- Public `paseo-relay-public`: `examples/paseo-relay/` behind the same live `caddy-docker-proxy` verifying strict `caddy_ext`-only network isolation, `/metrics` blocked with `403`, `/health` & `/ready` returning `200`, WebSocket `/ws` upgrade returning `101` even with a browser `Origin` header, and Caddy stripping `x-paseo-rerouted` / `x-reroute-target`.
 - `--block-private-networks` enforcement: [`tests/cdp_probe.py`](./tests/cdp_probe.py) drives real CDP navigation (`Target.createTarget` → `Page.navigate` → `Runtime.evaluate`) against a control `moli` without the flag and against `moli-public` through Caddy. The control must render an RFC1918 fixture and reach `169.254.169.254` (so the check is never vacuous); `moli-public` must fail all of: RFC1918 fixture, its own loopback CDP endpoint, and the cloud metadata endpoint.
-- Rootful misuse guard: with `docker-compose.rootless.yml` on a rootful daemon, `agent`, `multica-edge`, and `orca-server` refuse to start, and `scripts/rootless-fix-data-ownership.sh` refuses without touching `./data`.
+- Rootful misuse guard: with `docker-compose.rootless.yml` on a rootful daemon, `agent`, `multica-edge`, `orca-server`, and `paseo-server` refuse to start, and `scripts/rootless-fix-data-ownership.sh` refuses without touching `./data`.
 
 **Rootless job** — the workflow stops the rootful daemon, delegates cgroup v2 controllers to the runner user, enables linger, installs Rootless Docker as a systemd user service with `dockerd-rootless-setuptool.sh`, and runs [`tests/run-rootless-tests.sh`](./tests/run-rootless-tests.sh), which verifies:
 - The active daemon reports `name=rootless`.
 - Legacy data migration: reproduces subordinate-UID-owned data, checks the missing-override and ownership warnings, confirms UID `0` cannot write legacy files before migration, runs `scripts/rootless-fix-data-ownership.sh`, and confirms host and container can both write afterwards without `sudo`.
 - Bidirectional ownership (container ↔ host edit, `git`, delete), `zsh` startup without permission errors or compfix warnings, all 5 Coding Agent CLIs, and Distroless `moli` fetch.
 - `AGENT_MEMORY=4G` / `AGENT_CPUS=2.0` enforced (`memory.max` / `cpu.max` inside the container).
-- Claude Code in `agent` and `multica-edge`: `DISABLE_AUTOUPDATER=1`, root restriction active by default, lifted with `IS_SANDBOX=1`, and the entrypoint `NOTICE`.
-- `multica-edge` passes the `uid_map` guard and prints login guidance; `orca-server` starts and its state files are owned by the host user.
+- Claude Code in `agent`, `multica-edge`, and `paseo-server`: `DISABLE_AUTOUPDATER=1`, root restriction active by default, lifted with `IS_SANDBOX=1`, and the entrypoint `NOTICE`.
+- `multica-edge` passes the `uid_map` guard and prints login guidance; `orca-server` and `paseo-server` start with all state files (including `.generated-password`) owned by the host user; `paseo-relay` runs with read-only rootfs without needing any UID `0` override.
 
 ### 2. Automated & Manual Multi-Arch Builds (`.github/workflows/build-images.yml`)
 
-Before publishing multi-architecture (`linux/amd64`, `linux/arm64`) images to GHCR with OCI repository-link labels, the workflow runs `functional-tests.yml` (both the rootful and rootless jobs) as Stage 0 (any test failure blocks publication; an emergency `skip_tests` manual toggle is available for `workflow_dispatch`).
+Before publishing multi-architecture (`linux/amd64`, `linux/arm64`) images to GHCR with OCI repository-link labels, a `resolve-versions` pre-stage resolves the target `@getpaseo/cli` npm version (latest on schedule; Dockerfile default or manual `paseo_version` override on dispatch) and the `paseo-relay` `main` commit SHA, then passes them to Stage 0 `functional-tests.yml` (both rootful and rootless jobs; any failure blocks publication; an emergency `skip_tests` manual toggle is available for `workflow_dispatch`).
 
-**Scheduled Refreshes:** Every two days at `02:00 UTC`, a `no-cache` build publishes fresh rolling tags alongside dated tags (`YYYYMMDD-<run>`):
+**Scheduled Refreshes:** Every two days at `02:00 UTC`, a `no-cache` build publishes fresh rolling tags alongside dated/version tags:
 - `ghcr.io/<owner>/<repo>/agent:core` (Antigravity + Claude + Codex)
 - `ghcr.io/<owner>/<repo>/agent:full` & `ghcr.io/<owner>/<repo>/agent:latest` (all 5 Coding Agents)
 - `ghcr.io/<owner>/<repo>/multica:latest` (inherits from `agent:full`)
 - `ghcr.io/<owner>/<repo>/orca:latest` (inherits from `agent:full`)
+- `ghcr.io/<owner>/<repo>/paseo:latest` & `paseo:<version>` (inherits from `agent:full`)
 - `ghcr.io/<owner>/<repo>/moli:latest` (latest Rust headless browser)
+- `ghcr.io/<owner>/<repo>/paseo-relay:latest` & `paseo-relay:sha-<short>` (latest Elixir/OTP relay commit)
 
 **Manual On-Demand Builds:** Navigate to **Actions -> Build & Publish Agent Images -> Run workflow**:
-- **`mode: presets`**: Refreshes the preset matrix; optionally toggle `build_moli`, `build_multica`, and `build_orca`.
-- **`mode: custom`**: Pick any combination of Coding Agents and specify `custom_tag`; enabled `multica` / `orca` jobs automatically inherit `agent:<custom_tag>` and publish matching `<custom_tag>` and `<custom_tag>-YYYYMMDD-<run>` tags.
+- **`mode: presets`**: Refreshes the preset matrix; optionally toggle `build_moli`, `build_multica`, `build_orca`, `build_paseo`, `build_paseo_relay`, and optionally override `paseo_version`.
+- **`mode: custom`**: Pick any combination of Coding Agents and specify `custom_tag`; enabled `multica` / `orca` / `paseo` jobs automatically inherit `agent:<custom_tag>` and publish matching `<custom_tag>` and `<custom_tag>-YYYYMMDD-<run>` tags.
 
 > **First-Run Visibility Note:** Newly pushed GHCR packages default to **Private**. Internal CI Stage 2 pulls work automatically via OCI `source` labels; if you want unauthenticated local `docker compose pull`, change package visibility to **Public** under **Packages -> Package settings**.
 
@@ -445,7 +497,7 @@ Before publishing multi-architecture (`linux/amd64`, `linux/arm64`) images to GH
 
 ## Security Recommendations
 
-- **Zero-Privilege Runtime:** All containers run with `no-new-privileges:true` and `cap_drop: [ALL]`. On rootful Docker, `agent` / `multica-edge` / `orca-server` run as UID `1000` and `moli` as Distroless UID `65532`. With `docker-compose.rootless.yml`, the agent services run as namespaced UID `0` (= your host user); see the security trade-off in [Running on Rootless Docker](#running-on-rootless-docker).
-- **Keep Internal Ports Private:** Never publish the internal `moli` port (`9222`) to the host; expose `orca-server` only over Tailscale, WireGuard, a trusted LAN, or an SSH tunnel.
+- **Zero-Privilege Runtime:** All containers run with `no-new-privileges:true` and `cap_drop: [ALL]`. On rootful Docker, `agent` / `multica-edge` / `orca-server` / `paseo-server` run as UID `1000`, `moli` as Distroless UID `65532`, and `paseo-relay` as UID `10001`. With `docker-compose.rootless.yml`, the agent services run as namespaced UID `0` (= your host user); see the security trade-off in [Running on Rootless Docker](#running-on-rootless-docker).
+- **Keep Internal Ports Private:** Never publish the internal `moli` port (`9222`) to the host; expose `orca-server` and `paseo-server` only over Tailscale, WireGuard, a trusted LAN, or an SSH tunnel (for public remote access to Paseo, use the isolated `examples/paseo-relay/` DMZ stack).
 - **Minimal Host Mounts:** Mount only the dedicated `./data/workspace` folder—never bind-mount your host `$HOME` or `~/.ssh`.
 - **Commit Early and Often:** Coding Agents have read/write access to `/workspace` and shell execution privileges; keep active work tracked in Git.

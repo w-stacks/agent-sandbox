@@ -1,0 +1,64 @@
+# syntax=docker/dockerfile:1
+ARG BASE_IMAGE=agent_base
+FROM ${BASE_IMAGE}
+
+ARG PASEO_VERSION=0.19.2
+ARG PASEO_NODE_VERSION=22
+
+LABEL org.opencontainers.image.title="Paseo Server" \
+      org.opencontainers.image.version="${PASEO_VERSION}"
+
+ENV PASEO_HOME=/home/agent/.paseo \
+    PASEO_LISTEN=0.0.0.0:6767 \
+    PASEO_WEB_UI_ENABLED=true \
+    PASEO_LOG_FORMAT=json \
+    PASEO_LOG_LEVEL=info \
+    ONNXRUNTIME_NODE_INSTALL=skip
+
+# 底座镜像末尾已处于非 root (agent) 用户，直接以当前用户安装：
+# 复用 mise 在隔离目录安装私有 Node 运行时，不写入 ~/.local/share/mise 或 ~/.paseo，
+# 且 wrapper 与 entrypoint 直接调用私有 node，不污染工作区全局 PATH
+RUN set -eux; \
+    PASEO_RT="${APP_HOME}/.local/share/paseo-runtime"; \
+    mkdir -p "${APP_HOME}/.paseo" "${PASEO_RT}/npm"; \
+    MISE_DATA_DIR="${PASEO_RT}/mise" MISE_CACHE_DIR="/tmp/mise-paseo-cache" \
+        mise install "node@${PASEO_NODE_VERSION}"; \
+    NODE_BIN_DIR="$(MISE_DATA_DIR="${PASEO_RT}/mise" mise exec "node@${PASEO_NODE_VERSION}" -- node -p 'require("path").dirname(process.execPath)')"; \
+    ln -sfn "${NODE_BIN_DIR}" "${PASEO_RT}/node-bin"; \
+    PATH="${PASEO_RT}/node-bin:${PATH}" ONNXRUNTIME_NODE_INSTALL=skip npm install -g \
+        --prefix "${PASEO_RT}/npm" \
+        --cache /tmp/npm-paseo-cache \
+        "@getpaseo/cli@${PASEO_VERSION}"; \
+    SERVER_ENTRY="${PASEO_RT}/npm/lib/node_modules/@getpaseo/cli/node_modules/@getpaseo/server/dist/scripts/supervisor-entrypoint.js"; \
+    if [ ! -f "${SERVER_ENTRY}" ]; then \
+        SERVER_ENTRY="${PASEO_RT}/npm/lib/node_modules/@getpaseo/server/dist/scripts/supervisor-entrypoint.js"; \
+    fi; \
+    test -f "${SERVER_ENTRY}"; \
+    WEB_UI_DIR="$(dirname "$(dirname "${SERVER_ENTRY}")")/server/web-ui"; \
+    test -f "${WEB_UI_DIR}/index.html"; \
+    "${PASEO_RT}/node-bin/node" --check "${SERVER_ENTRY}"; \
+    printf '%s\n' "${SERVER_ENTRY}" > "${PASEO_RT}/server-entry"; \
+    printf '#!/bin/sh\nexec "%s/node-bin/node" --disable-warning=DEP0040 "%s/npm/bin/paseo" "$@"\n' \
+        "${PASEO_RT}" "${PASEO_RT}" > "${APP_HOME}/.local/bin/paseo"; \
+    chmod +x "${APP_HOME}/.local/bin/paseo"; \
+    rm -rf /tmp/mise-paseo-cache /tmp/npm-paseo-cache; \
+    INSTALLED_VER="$(paseo --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?' | head -n 1)"; \
+    test "${INSTALLED_VER}" = "${PASEO_VERSION}"
+
+# 仅修复缺少 other 读/执行位的条目（Rootless UID 0 兼容），避免递归 chmod 触发 overlay copy-up 导致镜像膨胀
+RUN find "${APP_HOME}/.local" \
+        \( -type d ! -perm -o=rx \) -o \
+        \( -type f ! -perm -o=r \) -o \
+        \( -type f -perm -u=x ! -perm -o=x \) \
+        | tee /tmp/perm-fix.list | xargs -r -d '\n' chmod a+rX \
+    && echo "Paseo permission fixes applied to $(wc -l < /tmp/perm-fix.list) entries" \
+    && rm -f /tmp/perm-fix.list
+
+COPY --chmod=755 entrypoint-paseo.sh /usr/local/bin/entrypoint-paseo.sh
+
+EXPOSE 6767
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD sh -c 'port="${PASEO_LISTEN##*:}"; curl -fsS "http://127.0.0.1:${port:-6767}/api/health" >/dev/null'
+
+ENTRYPOINT ["/usr/local/bin/entrypoint-paseo.sh"]

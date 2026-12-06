@@ -7,6 +7,17 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      paseo_version:
+        description: "Optional @getpaseo/cli version override for Paseo build & test"
+        type: string
+        required: false
+        default: ""
+      paseo_relay_ref:
+        description: "Optional git ref/SHA override for getpaseo/paseo-relay build & test"
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -33,6 +44,9 @@ jobs:
           docker buildx version
 
       - name: Run full functional test suite (Rootful)
+        env:
+          PASEO_VERSION: ${{ inputs.paseo_version }}
+          PASEO_RELAY_REF: ${{ inputs.paseo_relay_ref }}
         run: bash ./tests/run-functional-tests.sh
 
   rootless-tests:
@@ -133,6 +147,9 @@ jobs:
           DOCKER_HOST="${DOCKER_SOCK}" docker info 2>&1 | grep -i warning || true
 
       - name: Run Rootless Docker functional test suite
+        env:
+          PASEO_VERSION: ${{ inputs.paseo_version }}
+          PASEO_RELAY_REF: ${{ inputs.paseo_relay_ref }}
         run: bash ./tests/run-rootless-tests.sh
 
       - name: Dump rootless dockerd log on failure

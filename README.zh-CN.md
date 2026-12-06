@@ -2,18 +2,20 @@
 
 [English](./README.md) | 简体中文
 
-基于 **Debian 13 (`trixie-slim`)** 构建的非 root 容器化 AI Coding Agent 工作站。内置 `zsh` + `oh-my-zsh`（`random` 主题）、`mise` 按需语言运行时管理，以及独立 Rust 无头 CDP 浏览器 [`lexmount/moli`](https://github.com/lexmount/moli)。底座镜像支持在构建时按需勾选各类 Coding Agents，**Multica 边缘运行时** 与 **Orca 远程服务端** 通过独立子镜像继承扩展。
+基于 **Debian 13 (`trixie-slim`)** 构建的非 root 容器化 AI Coding Agent 工作站。内置 `zsh` + `oh-my-zsh`（`random` 主题）、`mise` 按需语言运行时管理、独立 Rust 无头 CDP 浏览器 [`lexmount/moli`](https://github.com/lexmount/moli)，以及独立 Elixir/OTP 端到端加密 WebSocket 中继 [`getpaseo/paseo-relay`](https://github.com/getpaseo/paseo-relay)。底座镜像支持在构建时按需勾选各类 Coding Agents，**Multica 边缘运行时**、**Orca 远程服务端** 与 **Paseo 服务端** 通过独立子镜像继承扩展。
 
 ## 架构概览
 
-本项目采用解耦的 **4 镜像架构（统一 Agent 底座 + 专用编排子镜像 + 独立无头浏览器）**：
+本项目采用解耦的 **6 镜像架构（统一 Agent 底座 + 专用编排子镜像 + 独立无头浏览器与中继）**：
 
 | Compose 服务 | Dockerfile | 基础镜像 | 说明 | 启用方式 |
 | :--- | :--- | :--- | :--- | :--- |
 | `agent` | `Dockerfile.agent` | `debian:trixie-slim` | 交互式 `zsh` 工作站，内置 `mise` 与按需安装的 Coding Agents | 默认启动 |
 | `multica-edge` | `Dockerfile.multica` | `agent` | 前台 PID 1 运行 Multica 边缘守护进程 | `--profile multica` |
 | `orca-server` | `Dockerfile.orca` | `agent` | 以无头远程服务模式运行 `orca-ide serve` | `--profile orca` |
+| `paseo-server` | `Dockerfile.paseo` | `agent` | 运行 Paseo 守护进程与内置 Web UI（`0.0.0.0:6767`），内置隔离 Node 22 运行时 | `--profile paseo` |
 | `moli` | `Dockerfile.moli` | `gcr.io/distroless/cc-debian13:nonroot` | 基于 Google Distroless 的私有 Rust CDP / WebDriver 浏览器（UID `65532`，无 shell / 包管理器，只读根文件系统，内部固定 IP `http://172.28.0.10:9222`） | 自动随栈启动 |
+| `paseo-relay` | `Dockerfile.paseo-relay` | `debian:trixie-slim` | 独立 Elixir/OTP 端到端加密 WebSocket 中继（UID `10001`，关闭分布式，只读根文件系统，独立 `paseo_relay_net`） | `--profile paseo-relay` |
 
 ### 底座镜像构建开关（`Dockerfile.agent`）
 
@@ -26,7 +28,7 @@
 | `INSTALL_PI` | Pi (`earendil-works/pi`，隔离私有 Node 24) | `pi` | `./data/state/pi` |
 | `INSTALL_BUILD_TOOLS` | 可选 C/C++ 编译工具链 (`build-essential`) | — | — |
 
-> **其他持久化目录：** 全局共享 Agent Skills（`npx skills -g`）持久化于 `./data/state/agents`；`multica-edge` 使用 `./data/state/multica` 与 `./data/state/multica-workspaces`；`orca-server` 使用 `./data/state/orca`。
+> **其他持久化目录：** 全局共享 Agent Skills（`npx skills -g`）持久化于 `./data/state/agents`；`multica-edge` 使用 `./data/state/multica` 与 `./data/state/multica-workspaces`；`orca-server` 使用 `./data/state/orca`；`paseo-server` 使用 `./data/state/paseo`。
 
 ---
 
@@ -40,16 +42,16 @@ cp .env.example .env
 # 预先创建宿主机目录并对齐属主至 PUID:PGID（默认 1000:1000）
 # （仅适用于普通 Rootful Docker。Rootless Docker 请跳过 chown，参见下文「在 Rootless Docker 下运行」）
 mkdir -p data/workspace data/mise data/mise-cache \
-  data/state/{gemini,claude,codex,goose,pi,agents,multica,multica-workspaces,orca}
+  data/state/{gemini,claude,codex,goose,pi,agents,multica,multica-workspaces,orca,paseo}
 sudo chown -R 1000:1000 data
 ```
 
 编辑 `.env`：
 - 设置 `CUSTOM_HOSTNAME` 自定义容器主机名。
 - 本地构建时可将 `PUID` / `PGID` 设为宿主机当前用户（`id -u` / `id -g`）；若拉取 GHCR 预构建镜像请保持 `1000:1000`。
-- 按宿主机资源适当调整 `AGENT_CPUS` / `AGENT_MEMORY` / `MOLI_CPUS` / `MOLI_MEMORY`。
-- **本地构建：** 保持 `AGENT_IMAGE`、`MULTICA_IMAGE`、`ORCA_IMAGE`、`MOLI_IMAGE` 为注释状态（默认使用 `*:local`），按需开启 `INSTALL_*` 开关。
-- **使用 GHCR 预构建镜像：** 取消上述 4 个 `*_IMAGE` 变量的注释并填入你的 `ghcr.io/<owner>/<repo>/...` 标签。
+- 按宿主机资源适当调整 `AGENT_CPUS` / `AGENT_MEMORY` / `MOLI_CPUS` / `MOLI_MEMORY` / `PASEO_RELAY_CPUS` / `PASEO_RELAY_MEMORY`。
+- **本地构建：** 保持 `AGENT_IMAGE`、`MULTICA_IMAGE`、`ORCA_IMAGE`、`PASEO_IMAGE`、`MOLI_IMAGE`、`PASEO_RELAY_IMAGE` 为注释状态（默认使用 `*:local`），按需开启 `INSTALL_*` 开关。
+- **使用 GHCR 预构建镜像：** 取消上述 6 个 `*_IMAGE` 变量的注释并填入你的 `ghcr.io/<owner>/<repo>/...` 标签。
 
 ### 2. 启动默认工作站
 
@@ -83,7 +85,7 @@ curl -sf http://172.28.0.10:9222/json/version | jq .  # 验证内部 moli CDP �
 
 ## 在 Rootless Docker 下运行
 
-在 [Rootless Docker](https://docs.docker.com/engine/security/rootless/) 下，容器内 UID `1000` 会映射到宿主机的 subuid（如 `100999`），写入 `./data` 的文件不属于你的宿主机用户，不用 `sudo` 就无法在宿主机上编辑。而容器内 UID `0` 恰好映射为**你自己的宿主机用户**。[`docker-compose.rootless.yml`](./docker-compose.rootless.yml) 利用这一点，将 `agent`、`multica-edge`、`orca-server` 以 `user: "0:0"` 运行（`HOME=/home/agent`，仍保持 `cap_drop: [ALL]` 与 `no-new-privileges`）。Rootful 与 Rootless 使用同一份镜像。
+在 [Rootless Docker](https://docs.docker.com/engine/security/rootless/) 下，容器内 UID `1000` 会映射到宿主机的 subuid（如 `100999`），写入 `./data` 的文件不属于你的宿主机用户，不用 `sudo` 就无法在宿主机上编辑。而容器内 UID `0` 恰好映射为**你自己的宿主机用户**。[`docker-compose.rootless.yml`](./docker-compose.rootless.yml) 利用这一点，将 `agent`、`multica-edge`、`orca-server`、`paseo-server` 以 `user: "0:0"` 运行（`HOME=/home/agent`，仍保持 `cap_drop: [ALL]` 与 `no-new-privileges`）。Rootful 与 Rootless 使用同一份镜像。
 
 ### 1. 启动
 
@@ -91,17 +93,19 @@ curl -sf http://172.28.0.10:9222/json/version | jq .  # 验证内部 moli CDP �
 cp .env.example .env
 # 不要 sudo chown：目录必须保持属于你的宿主机用户
 mkdir -p data/workspace data/mise data/mise-cache \
-  data/state/{gemini,claude,codex,goose,pi,agents,multica,multica-workspaces,orca}
+  data/state/{gemini,claude,codex,goose,pi,agents,multica,multica-workspaces,orca,paseo}
 
 docker compose -f docker-compose.yml -f docker-compose.rootless.yml up -d --build
 docker compose -f docker-compose.yml -f docker-compose.rootless.yml exec agent zsh
 
-# 可选子镜像
+# 可选子镜像与本地中继
 docker compose -f docker-compose.yml -f docker-compose.rootless.yml --profile multica up -d
 docker compose -f docker-compose.yml -f docker-compose.rootless.yml --profile orca up -d
+docker compose -f docker-compose.yml -f docker-compose.rootless.yml --profile paseo up -d
+docker compose -f docker-compose.yml -f docker-compose.rootless.yml --profile paseo-relay up -d
 ```
 
-CI 在真实的 Rootless Docker 守护进程下验证了：容器内创建的文件属于宿主机用户（反之亦然），宿主机无需 `sudo` 即可编辑、`git status`/提交和删除这些文件；`zsh`/`oh-my-zsh`、`mise`、全部 5 个 Coding Agent CLI、Distroless `moli`（无需覆盖配置）、`orca-server`，以及 `multica-edge`（验证到登录检查为止，CI 未运行已登录的守护进程）在命名空间内 UID `0` 下均可正常工作。
+CI 在真实的 Rootless Docker 守护进程下验证了：容器内创建的文件属于宿主机用户（反之亦然），宿主机无需 `sudo` 即可编辑、`git status`/提交和删除这些文件；`zsh`/`oh-my-zsh`、`mise`、全部 5 个 Coding Agent CLI、Distroless `moli` 与 `paseo-relay`（均无需覆盖配置）、`orca-server`、`paseo-server`（含宿主机直接可读的自动生成 `.generated-password`），以及 `multica-edge`（验证到登录检查为止，CI 未运行已登录的守护进程）在命名空间内 UID `0` 下均可正常工作。
 
 ### 2. 迁移已有数据（之前未使用覆盖配置运行过时）
 
@@ -116,7 +120,7 @@ docker compose -f docker-compose.yml -f docker-compose.rootless.yml down
 
 ### 3. 内置安全检查
 
-- **防止在 Rootful 下误用：** 若在普通 Rootful 守护进程上使用 `docker-compose.rootless.yml`，`entrypoint.sh` 会通过 `/proc/self/uid_map` 发现容器 UID `0` 映射到宿主机 root，拒绝启动 `agent`、`multica-edge` 与 `orca-server`。覆盖入口的一次性命令（`--entrypoint multica`、`--entrypoint orca-ide`）会绕过这一检查，因此切勿在 Rootful 守护进程上将它们与 Rootless 覆盖配置一起使用。
+- **防止在 Rootful 下误用：** 若在普通 Rootful 守护进程上使用 `docker-compose.rootless.yml`，`entrypoint.sh` 会通过 `/proc/self/uid_map` 发现容器 UID `0` 映射到宿主机 root，拒绝启动 `agent`、`multica-edge`、`orca-server` 与 `paseo-server`。覆盖入口的一次性命令（`--entrypoint multica`、`--entrypoint orca-ide`、`--entrypoint paseo`）会绕过这一检查，因此切勿在 Rootful 守护进程上将它们与 Rootless 覆盖配置一起使用。
 - **缺少覆盖配置提示：** 在 Rootless Docker 下未使用覆盖配置时，容器会打印 `[agent-sandbox] WARN: Running as UID 1000 inside a user namespace ...` 及正确的启动命令。
 - **属主提示：** 启动时，若挂载的状态目录不可写或包含不属于当前 UID 的文件，会打印警告及对应修复方法（Rootless：迁移脚本；Rootful：`sudo chown`）。
 
@@ -139,7 +143,7 @@ dockerd-rootless-setuptool.sh install            # CI 额外加了 --force，因
 ### 5. Claude Code 在命名空间内 UID 0 下的行为
 
 - 以 UID `0` 运行时，Claude Code 会拒绝 `--dangerously-skip-permissions` / `bypassPermissions`（`cannot be used with root/sudo privileges`），尽管这里的 UID `0` 实际是你的普通宿主机用户。逐条确认权限的交互式使用不受影响。
-- 在 `.env` 中设置 `IS_SANDBOX=1`（[`.env.example`](./.env.example) 中默认注释）可解除该限制；CI 在 `agent` 与 `multica-edge` 中都验证了这两种行为。这不是 Claude Code 官方文档中的开关，未来版本可能失效。开启后，Agent 将在不逐条确认的情况下读写 `/workspace` 与 `./data/state/*`；入口脚本会打印 `[agent-sandbox] NOTICE` 提醒。
+- 在 `.env` 中设置 `IS_SANDBOX=1`（[`.env.example`](./.env.example) 中默认注释）可解除该限制；CI 在 `agent`、`multica-edge` 与 `paseo-server` 中都验证了这两种行为。这不是 Claude Code 官方文档中的开关，未来版本可能失效。开启后，Agent 将在不逐条确认的情况下读写 `/workspace` 与 `./data/state/*`；入口脚本会打印 `[agent-sandbox] NOTICE` 提醒。
 - **Rootless Docker 下的 `multica-edge` 需要 `IS_SANDBOX=1`** 才能执行 Claude Code 任务：`multica` 可执行文件中包含 `bypassPermissions` / `--dangerously-skip-permissions` 参数，以及它自己的提示 `Claude Code refuses bypassPermissions under root/sudo privileges ... or set IS_SANDBOX=1`。（该结论来自对可执行文件的扫描，CI 未运行真实任务。如需确认实际参数，可在任务执行时运行 `docker compose exec multica-edge ps -eo args | grep claude`。）
 - 覆盖配置设置了 `DISABLE_AUTOUPDATER=1`：Claude Code 安装在镜像中属于 UID `1000` 的目录，UID `0` 无法写入，请通过拉取或重建镜像来升级。
 
@@ -245,7 +249,51 @@ pi                         # Pi Coding Agent（进入会话后执行 /login）
    ```
 3. 将配对链接粘贴至 Orca Desktop（`Settings -> Remote Orca Servers -> Add server`）。
 
-### 5. 使用 `moli` 无头浏览器
+### 5. 运行 Paseo 服务端与 Paseo Relay
+
+#### 5.1 Paseo 服务端（`--profile paseo`）
+
+`paseo-server` 继承 `agent` 底座，在 `~/.local/share/paseo-runtime` 隔离的 Node 22 运行时中安装固定版本的 `@getpaseo/cli`（已自带 `@getpaseo/server`、`node-pty` 预编译二进制与自托管 Web UI），不污染工作区全局 `PATH` 与 `mise` shims。
+
+1. 启动 `paseo-server`（默认仅绑定 `127.0.0.1:6767`，且显式设置 `PASEO_RELAY_ENABLED=false` 避免悄悄外连 `relay.paseo.sh`）：
+   ```bash
+   docker compose --profile paseo up -d --build
+   ```
+2. **密码鉴权（默认安全）：**
+   - 若在 `.env` 中设置 `PASEO_PASSWORD` 或挂载 `/run/secrets/paseo_password`，则直接使用该密码。
+   - 若均未提供，`entrypoint-paseo.sh` 首次启动会自动生成 32 字节随机 base64url 密码并持久化至 `./data/state/paseo/.generated-password`（权限 `0600`），日志仅输出文件路径，绝不打印密码明文。
+   - 通过 `http://127.0.0.1:6767`（或经 SSH 隧道 / Tailscale IP）访问内置 Web UI，可用 `curl -sf http://127.0.0.1:6767/api/health` 检查健康状态。
+   - 一次性 CLI 示例：`docker compose --profile paseo run --rm --no-deps --entrypoint paseo paseo-server --version`。
+
+> **Rootless Docker：** Paseo 通过 `@anthropic-ai/claude-agent-sdk` 调用 Claude Code，在 `docker-compose.rootless.yml` 下如需以绕过确认模式运行 Claude 任务，请在 `.env` 中设置 `IS_SANDBOX=1`。
+
+#### 5.2 本地/内网 Paseo Relay（`--profile paseo-relay`）
+
+如需本地或内网联调，`docker-compose.yml` 提供了可选的 `paseo-relay` 服务，仅接入独立桥接网络 `paseo_relay_net`（`172.31.0.0/24`，绝不接入 `agent_net`）。容器以非 root UID `10001`、只读根文件系统、`/tmp` `tmpfs` 与 `RELEASE_DISTRIBUTION=none`（不启动 `epmd` 4369 端口、镜像内无 `COOKIE`）运行。
+
+```bash
+# 启动本地中继（默认仅绑定 127.0.0.1:4000）
+docker compose --profile paseo-relay up -d --build
+curl -sf http://127.0.0.1:4000/health   # {"status":"ok"}
+curl -sf http://127.0.0.1:4000/ready    # {"status":"ready"}
+```
+
+让 `paseo-server` 连接本地中继时，在 `.env` 中配置：
+```dotenv
+PASEO_RELAY_ENABLED=true
+PASEO_RELAY_ENDPOINT=paseo-relay:4000
+PASEO_RELAY_USE_TLS=false
+# PASEO_RELAY_PUBLIC_ENDPOINT 填写手机/桌面客户端实际可访问的地址（将写入配对二维码）
+```
+
+#### 5.3 通过 `caddy-docker-proxy` 独立部署公网 Paseo Relay（DMZ 隔离模式）
+
+公网远程访问时，请使用独立模板 [`examples/paseo-relay/`](./examples/paseo-relay/)，容器**仅接入** `caddy_ext`（严禁接入 `agent_net`、`moli_net` 或 `paseo_relay_net`）：
+- Caddy 的 `0_handle` 拦截 `/metrics`（返回 `HTTP 403`），避免泄露连接数与 BEAM 节点状态。
+- Caddy 的 `1_handle` 为 `/ws`、`/health`、`/ready` 提供 HTTPS/WSS 反代，并剥离客户端可能伪造的 `x-paseo-rerouted`、`x-reroute-target` 请求头（不拦截 `Origin`，浏览器 Web 客户端需要该请求头，且载荷为端到端加密、无 Cookie 鉴权）。
+- `paseo-relay` 本身不校验调用方身份，请通过容器 CPU/内存限额以及 `PASEO_RELAY_ACCEPTORS` / `PASEO_RELAY_CONNECTIONS_PER_ACCEPTOR` / `PASEO_RELAY_INGRESS_BUDGET_BYTES` 控制资源占用。
+
+### 6. 使用 `moli` 无头浏览器
 
 #### 5.1 默认栈内网调试访问
 
@@ -402,42 +450,46 @@ echo "wss://moli.example.com${WS_PATH}?token=<your-token>"
 
 ### 1. 完整端到端功能测试工作流（`.github/workflows/functional-tests.yml`）
 
-在推送至 `main`、`pull_request`、手动触发 `workflow_dispatch`，以及 `build-images.yml` **发布前门禁**阶段自动运行。工作流在 `linux/amd64` 上运行两个任务（都会以 `full` 预设构建全部 4 个镜像），关键结果同时写入各任务的 **Summary** 概览页。两个脚本都**仅限 CI 运行**（未设置 `CI=true` 时拒绝执行，因为它们会覆盖 `.env`、修改 `./data` 属主并执行 `docker compose down -v`）。
+在推送至 `main`、`pull_request`、手动触发 `workflow_dispatch`，以及 `build-images.yml` **发布前门禁**阶段自动运行。工作流在 `linux/amd64` 上运行两个任务（都会以 `full` 预设构建全部 6 个镜像），关键结果同时写入各任务的 **Summary** 概览页。两个脚本都**仅限 CI 运行**（未设置 `CI=true` 时拒绝执行，因为它们会覆盖 `.env`、修改 `./data` 属主并执行 `docker compose down -v`）。
 
 **Rootful 任务** —— [`tests/run-functional-tests.sh`](./tests/run-functional-tests.sh) 验证：
-- Shell/Python 语法、Compose 配置校验（主栈、主栈 + `docker-compose.rootless.yml`、`examples/moli-standalone`、`examples/moli-public`）、Dockerfile Buildx 检查。
-- 为 Rootless 兼容而加的权限修复镜像层足够小（< 50 MB，没有把 `~/.local` 整体复制一遍）。
+- Shell/Python 语法、Compose 配置校验（主栈、主栈 + `docker-compose.rootless.yml`、`examples/moli-standalone`、`examples/moli-public`、`examples/paseo-relay`）、Dockerfile Buildx 检查。
+- `agent`、`multica`、`paseo` 中为 Rootless 兼容而加的权限修复镜像层均足够小（< 50 MB，没有把 `~/.local` 整体复制一遍）。
 - `agent` 容器：非 root `1000:1000`、`zsh`、`mise`、全部 5 个 Coding Agent CLI（`agy`、`claude`、`codex` 软链映射、`goose`、`pi` 私有 Node 24）、`agy` `settings.json` 自动初始化、不出现 `[agent-sandbox] WARN` 警告，以及 UID `1000` 不会触发 Claude Code 的 root 限制。
 - 内部 Distroless `moli`：UID `65532`/`nonroot`、不存在 `/bin/sh`、只读根文件系统且 `/tmp` 为 tmpfs、`/json/version`（`172.28.0.10:9222`）、`/status`，以及使用 `moli fetch` 渲染 `agent_net` 内的本地 HTTP 测试页面（不依赖外部站点）。
 - `multica-edge`：`docker compose run --entrypoint multica` 一次性命令执行、`auth status` 子命令存在性、未登录启动时打印登录指引并以非零退出码退出，以及对 `multica` 可执行文件中 Claude 权限参数的参考性扫描。
 - `orca-server`：`orca-ide --version` 及服务端启动与配对日志输出。
+- `paseo-server` 与本地 `paseo-relay`：一次性 `paseo --version`、私有 Node 不污染全局 `PATH`、`/api/health`、Web UI HTML、自动生成 `0600` `.generated-password` 且日志不含明文、`/api/status` 鉴权（`401` vs `200`）与 `PASEO_PASSWORD` 覆盖优先级、`PASEO_RELAY_ENABLED=false` 默认值、`paseo-relay` 非 root UID `10001` / 只读根文件系统 / 无 `COOKIE` / 未监听 `epmd` 4369 / `/health` & `/ready` & `/metrics`、严格 `paseo_relay_net` 隔离（不可达 `172.28.0.10:9222`、`agent` 无法解析），以及 `paseo-server` → `paseo-relay` 真实 WebSocket 握手（`paseo_relay_active_websockets >= 1`）。
 - 独立 `moli`：`examples/moli-standalone/` 独立 `moli_net` 网络与跨网络客户端容器访问（同样执行上述 Distroless 检查）。
 - 公网 `moli-public`：使用真实 `lucaslorentz/caddy-docker-proxy` 容器拉起 `examples/moli-public/`，校验只读根文件系统与仅挂载 `caddy_ext` 网络；实测无 Token / 错误 Bearer 或 Query Token 返回 `401`、合法 Token 携带 `Origin` 头返回 `403`、Bearer 与 Query Token 返回 `200`，以及经 Caddy 的 WebSocket 升级（`?token=` 返回 `101`、携带 `Origin` 返回 `403`、无 Token 返回 `401`）。
+- 公网 `paseo-relay-public`：在同一个真实 `caddy-docker-proxy` 后拉起 `examples/paseo-relay/`，校验仅挂载 `caddy_ext`、`/metrics` 返回 `403`、`/health` 与 `/ready` 返回 `200`、携带浏览器 `Origin` 头的 `/ws` 升级返回 `101`，以及 Caddy 配置已剥离 `x-paseo-rerouted` 与 `x-reroute-target`。
 - `--block-private-networks` 实际生效：[`tests/cdp_probe.py`](./tests/cdp_probe.py) 通过真实 CDP 导航（`Target.createTarget` → `Page.navigate` → `Runtime.evaluate`），分别控制未开启该参数的对照 `moli` 与经 Caddy 的 `moli-public`。对照组必须能渲染 RFC1918 测试页并访问 `169.254.169.254`（保证测试不会空跑）；`moli-public` 访问 RFC1918 测试页、自身回环 CDP 端点与云元数据地址必须全部失败。
-- 防误用守卫：在 Rootful 守护进程上使用 `docker-compose.rootless.yml` 时，`agent`、`multica-edge`、`orca-server` 都拒绝启动；`scripts/rootless-fix-data-ownership.sh` 拒绝执行且不改动 `./data`。
+- 防误用守卫：在 Rootful 守护进程上使用 `docker-compose.rootless.yml` 时，`agent`、`multica-edge`、`orca-server`、`paseo-server` 都拒绝启动；`scripts/rootless-fix-data-ownership.sh` 拒绝执行且不改动 `./data`。
 
 **Rootless 任务** —— 工作流先停止 Rootful 守护进程，把 cgroup v2 控制器委派给 runner 用户并开启 linger，用 `dockerd-rootless-setuptool.sh` 将 Rootless Docker 安装为 systemd 用户服务，然后执行 [`tests/run-rootless-tests.sh`](./tests/run-rootless-tests.sh)，验证：
 - 当前守护进程报告 `name=rootless`。
 - 旧数据迁移：复现属于 subuid 的旧数据，检查缺少覆盖配置和属主不一致两类警告，确认迁移前 UID `0` 无法写入旧文件，执行 `scripts/rootless-fix-data-ownership.sh` 后宿主机与容器都能在不使用 `sudo` 的情况下写入。
 - 双向属主一致（容器 ↔ 宿主机编辑、`git`、删除）、`zsh` 启动无权限错误且无 compfix 警告、全部 5 个 Coding Agent CLI，以及 Distroless `moli` fetch。
 - `AGENT_MEMORY=4G` / `AGENT_CPUS=2.0` 实际生效（容器内 `memory.max` / `cpu.max`）。
-- `agent` 与 `multica-edge` 中的 Claude Code：`DISABLE_AUTOUPDATER=1`、默认触发 root 限制、设置 `IS_SANDBOX=1` 后解除，以及入口脚本的 `NOTICE` 提示。
-- `multica-edge` 通过 `uid_map` 守卫并打印登录指引；`orca-server` 正常启动且其状态文件属于宿主机用户。
+- `agent`、`multica-edge` 与 `paseo-server` 中的 Claude Code：`DISABLE_AUTOUPDATER=1`、默认触发 root 限制、设置 `IS_SANDBOX=1` 后解除，以及入口脚本的 `NOTICE` 提示。
+- `multica-edge` 通过 `uid_map` 守卫并打印登录指引；`orca-server` 与 `paseo-server` 正常启动且其状态文件（含 `.generated-password`）均属于宿主机用户；`paseo-relay` 无需 UID `0` 覆盖即可以只读根文件系统正常运行。
 
 ### 2. 自动定时与手动多架构构建（`.github/workflows/build-images.yml`）
 
-在向 GHCR 推送多架构（`linux/amd64`、`linux/arm64`）镜像前，工作流会先执行 Stage 0 `functional-tests` 门禁（包括 Rootful 与 Rootless 两个任务，任一测试失败即阻断发布；手动触发时可通过 `skip_tests` 紧急跳过）。
+在向 GHCR 推送多架构（`linux/amd64`、`linux/arm64`）镜像前，工作流先通过 `resolve-versions` 前置任务解析本次 `@getpaseo/cli` npm 版本（定时构建自动取最新版；手动触发沿用 Dockerfile 默认版本或 `paseo_version` 指定值）与 `paseo-relay` `main` commit SHA，并将其传入 Stage 0 `functional-tests` 门禁（包括 Rootful 与 Rootless 两个任务，任一测试失败即阻断发布；手动触发时可通过 `skip_tests` 紧急跳过）。
 
-**定时刷新：** 每两天 `02:00 UTC` 执行一次 `no-cache` 构建，同时发布滚动标签与日期构建号标签（`YYYYMMDD-<run>`）：
+**定时刷新：** 每两天 `02:00 UTC` 执行一次 `no-cache` 构建，同时发布滚动标签与日期/版本标签：
 - `ghcr.io/<owner>/<repo>/agent:core`（Antigravity + Claude + Codex）
 - `ghcr.io/<owner>/<repo>/agent:full` 与 `ghcr.io/<owner>/<repo>/agent:latest`（全部 5 个 Coding Agents）
 - `ghcr.io/<owner>/<repo>/multica:latest`（继承 `agent:full`）
 - `ghcr.io/<owner>/<repo>/orca:latest`（继承 `agent:full`）
+- `ghcr.io/<owner>/<repo>/paseo:latest` 与 `paseo:<version>`（继承 `agent:full`）
 - `ghcr.io/<owner>/<repo>/moli:latest`（最新 Rust 无头浏览器）
+- `ghcr.io/<owner>/<repo>/paseo-relay:latest` 与 `paseo-relay:sha-<short>`（最新 Elixir/OTP 中继提交）
 
 **手动按需构建：** 进入 **Actions -> Build & Publish Agent Images -> Run workflow**：
-- **`mode: presets`**：刷新预设矩阵，可按需开关 `build_moli`、`build_multica`、`build_orca`。
-- **`mode: custom`**：自由勾选 Coding Agents 并指定 `custom_tag`，启用的 `multica` / `orca` 子镜像会自动继承 `agent:<custom_tag>` 并发布对应 `<custom_tag>` 与 `<custom_tag>-YYYYMMDD-<run>` 标签。
+- **`mode: presets`**：刷新预设矩阵，可按需开关 `build_moli`、`build_multica`、`build_orca`、`build_paseo`、`build_paseo_relay`，并可指定 `paseo_version`。
+- **`mode: custom`**：自由勾选 Coding Agents 并指定 `custom_tag`，启用的 `multica` / `orca` / `paseo` 子镜像会自动继承 `agent:<custom_tag>` 并发布对应 `<custom_tag>` 与 `<custom_tag>-YYYYMMDD-<run>` 标签。
 
 > **首次推送可见性提示：** 新推送的 GHCR 包默认为 **Private**。CI 内部 Stage 2 拉取已通过 OCI `source` 标签自动授权；如需本地免登录 `docker compose pull`，请在 **Packages -> Package settings** 中将可见性改为 **Public**。
 
@@ -445,7 +497,7 @@ echo "wss://moli.example.com${WS_PATH}?token=<your-token>"
 
 ## 安全建议
 
-- **零特权基线：** 所有容器都启用 `no-new-privileges:true` 与 `cap_drop: [ALL]`。普通 Rootful Docker 下，`agent` / `multica-edge` / `orca-server` 以 UID `1000` 运行，`moli` 以 Distroless UID `65532` 运行；使用 `docker-compose.rootless.yml` 时，agent 类服务以命名空间内 UID `0`（即你的宿主机用户）运行，安全取舍见[在 Rootless Docker 下运行](#在-rootless-docker-下运行)。
-- **内部端口不暴露：** 严禁将内部 `moli` 的 `9222` 端口映射到宿主机；`orca-server` 仅应通过 Tailscale、WireGuard、可信内网或 SSH 隧道访问。
+- **零特权基线：** 所有容器都启用 `no-new-privileges:true` 与 `cap_drop: [ALL]`。普通 Rootful Docker 下，`agent` / `multica-edge` / `orca-server` / `paseo-server` 以 UID `1000` 运行，`moli` 以 Distroless UID `65532` 运行，`paseo-relay` 以 UID `10001` 运行；使用 `docker-compose.rootless.yml` 时，agent 类服务以命名空间内 UID `0`（即你的宿主机用户）运行，安全取舍见[在 Rootless Docker 下运行](#在-rootless-docker-下运行)。
+- **内部端口不暴露：** 严禁将内部 `moli` 的 `9222` 端口映射到宿主机；`orca-server` 与 `paseo-server` 仅应通过 Tailscale、WireGuard、可信内网或 SSH 隧道访问（公网远程接入 Paseo 请使用独立的 `examples/paseo-relay/` DMZ 栈）。
 - **最小化宿主机挂载：** 仅挂载专用的 `./data/workspace` 目录，切勿将宿主机 `$HOME` 或 `~/.ssh` 直接挂载进容器。
 - **及时提交代码：** Coding Agents 对 `/workspace` 拥有读写与命令执行权限，请保持工作区变更受 Git 跟踪。

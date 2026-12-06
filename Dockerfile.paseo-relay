@@ -1,0 +1,75 @@
+# syntax=docker/dockerfile:1
+ARG ELIXIR_IMAGE=hexpm/elixir:1.20.2-erlang-29.0.5-debian-trixie-20260713-slim
+FROM ${ELIXIR_IMAGE} AS build
+
+ARG PASEO_RELAY_REF=main
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# 同时兼容分支、Tag 与完整 commit SHA 的浅克隆拉取
+RUN set -eux; \
+    if ! git clone --depth 1 --branch "${PASEO_RELAY_REF}" https://github.com/getpaseo/paseo-relay.git /src; then \
+        rm -rf /src; \
+        git init /src; \
+        git -C /src remote add origin https://github.com/getpaseo/paseo-relay.git; \
+        git -C /src fetch --depth 1 origin "${PASEO_RELAY_REF}"; \
+        git -C /src checkout FETCH_HEAD; \
+    fi; \
+    git -C /src rev-parse HEAD > /src/RELAY_COMMIT; \
+    cat /src/RELAY_COMMIT
+
+WORKDIR /src
+ENV MIX_ENV=prod
+
+RUN set -eux; \
+    # 在 QEMU 模拟的 arm64 构建环境中避免 Erlang JIT 双映射段错误（仅作用于构建期，不影响运行期）
+    export ERL_FLAGS="+JMsingle true"; \
+    mix local.hex --force; \
+    mix local.rebar --force; \
+    mix deps.get --only prod; \
+    mix compile; \
+    mix release; \
+    # 严禁将构建期生成的 Erlang 分布式 COOKIE 留在公开镜像中
+    rm -f /src/_build/prod/rel/paseo_relay/releases/COOKIE; \
+    cp /src/RELAY_COMMIT /src/_build/prod/rel/paseo_relay/RELAY_COMMIT
+
+# 运行阶段与构建阶段保持同源 Debian 13 (trixie-slim)，确保 Erlang crypto 与系统 OpenSSL ABI 一致
+FROM debian:trixie-slim
+
+LABEL org.opencontainers.image.title="Paseo Relay"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libstdc++6 \
+    libsctp1 \
+    openssl \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 relay \
+    && useradd --uid 10001 --gid 10001 --home-dir /tmp --no-create-home --shell /usr/sbin/nologin relay
+
+WORKDIR /app
+COPY --from=build /src/_build/prod/rel/paseo_relay ./
+RUN chmod -R a+rX /app && test ! -e /app/releases/COOKIE
+
+# 单节点默认关闭 Erlang 分布式（不启动 epmd、不监听 4369）；
+# 若后续需要多节点集群，请在运行时显式设置 RELEASE_DISTRIBUTION=name/sname、RELEASE_NODE 与 RELEASE_COOKIE。
+ENV HOME=/tmp \
+    RELEASE_DISTRIBUTION=none \
+    RELEASE_TMP=/tmp \
+    ERL_CRASH_DUMP=/dev/null \
+    PASEO_RELAY_HOST=0.0.0.0 \
+    PASEO_RELAY_PORT=4000 \
+    PASEO_RELAY_DRAIN=false
+
+USER 10001:10001
+
+# 在最终非 root 镜像内校验 BEAM、crypto 与单节点 syn 可正常启动
+RUN ["/app/bin/paseo_relay", "eval", "{:ok, _} = Application.ensure_all_started(:syn); 0 = :syn.local_registry_count(:paseo_relay_owners); IO.puts(:ok)"]
+
+EXPOSE 4000
+
+ENTRYPOINT ["/app/bin/paseo_relay"]
+CMD ["start"]

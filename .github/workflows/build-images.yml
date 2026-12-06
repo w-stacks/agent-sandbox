@@ -35,6 +35,18 @@ on:
         description: "基于底座增量构建 orca 子镜像"
         type: boolean
         default: true
+      build_paseo:
+        description: "基于底座增量构建 paseo 子镜像"
+        type: boolean
+        default: true
+      paseo_version:
+        description: "[paseo] 指定 @getpaseo/cli 版本（留空时手动构建沿用 Dockerfile 默认版本，定时构建自动取 npm 最新版）"
+        type: string
+        default: ""
+      build_paseo_relay:
+        description: "构建独立 paseo-relay 中继镜像"
+        type: boolean
+        default: true
       install_build_tools:
         description: "[custom] 安装 C/C++ 编译工具链 (build-essential)"
         type: boolean
@@ -77,19 +89,67 @@ env:
 
 jobs:
   # ============================================================================
+  # Pre-Stage: 解析本次构建与测试门禁共用的 Paseo npm 版本与 paseo-relay commit SHA
+  # ============================================================================
+  resolve-versions:
+    runs-on: ubuntu-latest
+    outputs:
+      paseo_version: ${{ steps.resolve.outputs.paseo_version }}
+      paseo_relay_commit: ${{ steps.resolve.outputs.paseo_relay_commit }}
+      paseo_relay_short: ${{ steps.resolve.outputs.paseo_relay_short }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Resolve Paseo and Paseo Relay versions
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PASEO_VERSION: ${{ inputs.paseo_version }}
+        run: |
+          set -euo pipefail
+          DEFAULT_PASEO_VERSION="$(sed -n 's/^ARG PASEO_VERSION=//p' Dockerfile.paseo | head -n 1)"
+          if [ -n "${INPUT_PASEO_VERSION}" ]; then
+            PASEO_VER="${INPUT_PASEO_VERSION}"
+          elif [ "${EVENT_NAME}" = "schedule" ]; then
+            PASEO_VER="$(curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+              https://registry.npmjs.org/@getpaseo/cli/latest | jq -r '.version')"
+            test -n "${PASEO_VER}" && test "${PASEO_VER}" != "null"
+          else
+            PASEO_VER="${DEFAULT_PASEO_VERSION}"
+          fi
+
+          RELAY_COMMIT="$(git ls-remote https://github.com/getpaseo/paseo-relay.git refs/heads/main | awk '{print $1}')"
+          test -n "${RELAY_COMMIT}"
+          RELAY_SHORT="$(printf '%s' "${RELAY_COMMIT}" | cut -c1-12)"
+
+          echo "Resolved PASEO_VERSION=${PASEO_VER}"
+          echo "Resolved PASEO_RELAY_COMMIT=${RELAY_COMMIT}"
+          {
+            echo "paseo_version=${PASEO_VER}"
+            echo "paseo_relay_commit=${RELAY_COMMIT}"
+            echo "paseo_relay_short=${RELAY_SHORT}"
+          } >> "$GITHUB_OUTPUT"
+
+  # ============================================================================
   # Stage 0: 发布前完整功能测试门禁（失败将阻断后续 GHCR 发布）
   # ============================================================================
   functional-tests:
+    needs: [resolve-versions]
     if: github.event_name == 'schedule' || inputs.skip_tests != true
     uses: ./.github/workflows/functional-tests.yml
+    with:
+      paseo_version: ${{ needs.resolve-versions.outputs.paseo_version }}
+      paseo_relay_ref: ${{ needs.resolve-versions.outputs.paseo_relay_commit }}
 
   # ============================================================================
   # Stage 1A: 独立无头 CDP 浏览器 (lexmount/moli)
   # ============================================================================
   build-moli:
-    needs: [functional-tests]
+    needs: [resolve-versions, functional-tests]
     if: |
       always() && !cancelled() &&
+      needs.resolve-versions.result == 'success' &&
       (needs.functional-tests.result == 'success' || needs.functional-tests.result == 'skipped') &&
       (github.event_name == 'schedule' || inputs.build_moli == true)
     runs-on: ubuntu-latest
@@ -140,12 +200,76 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
 
   # ============================================================================
+  # Stage 1D: 独立 Paseo WebSocket 中继镜像 (getpaseo/paseo-relay)
+  # ============================================================================
+  build-paseo-relay:
+    needs: [resolve-versions, functional-tests]
+    if: |
+      always() && !cancelled() &&
+      needs.resolve-versions.result == 'success' &&
+      (needs.functional-tests.result == 'success' || needs.functional-tests.result == 'skipped') &&
+      (github.event_name == 'schedule' || inputs.build_paseo_relay == true)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare image metadata
+        id: meta
+        env:
+          REPO_RAW: ${{ github.repository }}
+          RUN_NUM: ${{ github.run_number }}
+          RELAY_SHORT: ${{ needs.resolve-versions.outputs.paseo_relay_short }}
+        run: |
+          REPO=$(echo "${REPO_RAW}" | tr '[:upper:]' '[:lower:]')
+          BUILD_DATE=$(date -u +%Y%m%d)
+          {
+            echo "tags<<EOF"
+            echo "${REGISTRY}/${REPO}/paseo-relay:latest"
+            echo "${REGISTRY}/${REPO}/paseo-relay:${BUILD_DATE}-${RUN_NUM}"
+            echo "${REGISTRY}/${REPO}/paseo-relay:sha-${RELAY_SHORT}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push paseo-relay
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile.paseo-relay
+          platforms: linux/amd64,linux/arm64
+          push: true
+          pull: true
+          no-cache: ${{ github.event_name == 'schedule' || inputs.force_no_cache == true }}
+          build-args: |
+            PASEO_RELAY_REF=${{ needs.resolve-versions.outputs.paseo_relay_commit }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.resolve-versions.outputs.paseo_relay_short }}
+            io.agent-sandbox.paseo-relay.commit=${{ needs.resolve-versions.outputs.paseo_relay_commit }}
+
+  # ============================================================================
   # Stage 1B: 底座镜像 - 预设矩阵 (agent:core & agent:full + latest)
   # ============================================================================
   build-agent-presets:
-    needs: [functional-tests]
+    needs: [resolve-versions, functional-tests]
     if: |
       always() && !cancelled() &&
+      needs.resolve-versions.result == 'success' &&
       (needs.functional-tests.result == 'success' || needs.functional-tests.result == 'skipped') &&
       (github.event_name == 'schedule' || inputs.mode == 'presets')
     runs-on: ubuntu-latest
@@ -231,9 +355,10 @@ jobs:
   # Stage 1C: 底座镜像 - 手动定制构建 (agent:<custom_tag>)
   # ============================================================================
   build-agent-custom:
-    needs: [functional-tests]
+    needs: [resolve-versions, functional-tests]
     if: |
       always() && !cancelled() &&
+      needs.resolve-versions.result == 'success' &&
       (needs.functional-tests.result == 'success' || needs.functional-tests.result == 'skipped') &&
       github.event_name == 'workflow_dispatch' && inputs.mode == 'custom'
     runs-on: ubuntu-latest
@@ -443,3 +568,84 @@ jobs:
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
+
+  # ============================================================================
+  # Stage 2C: Paseo Server 子镜像（继承 agent 底座）
+  # ============================================================================
+  build-paseo:
+    needs: [resolve-versions, build-agent-presets, build-agent-custom]
+    if: |
+      always() && !cancelled() &&
+      needs.resolve-versions.result == 'success' &&
+      (github.event_name == 'schedule' || inputs.build_paseo == true) &&
+      (
+        (needs.build-agent-presets.result == 'success' && needs.build-agent-custom.result == 'skipped') ||
+        (needs.build-agent-custom.result == 'success' && needs.build-agent-presets.result == 'skipped')
+      )
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve base image and target tags
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          MODE: ${{ inputs.mode }}
+          CUSTOM_TAG: ${{ inputs.custom_tag }}
+          PASEO_VER: ${{ needs.resolve-versions.outputs.paseo_version }}
+          REPO_RAW: ${{ github.repository }}
+          RUN_NUM: ${{ github.run_number }}
+        run: |
+          REPO=$(echo "${REPO_RAW}" | tr '[:upper:]' '[:lower:]')
+          BUILD_DATE=$(date -u +%Y%m%d)
+          if [ "${EVENT_NAME}" = "schedule" ] || [ "${MODE}" = "presets" ]; then
+            echo "base_image=${REGISTRY}/${REPO}/agent:full" >> "$GITHUB_OUTPUT"
+            {
+              echo "tags<<EOF"
+              echo "${REGISTRY}/${REPO}/paseo:latest"
+              echo "${REGISTRY}/${REPO}/paseo:${PASEO_VER}"
+              echo "${REGISTRY}/${REPO}/paseo:${BUILD_DATE}-${RUN_NUM}"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          else
+            TAG="${CUSTOM_TAG:-custom}"
+            echo "base_image=${REGISTRY}/${REPO}/agent:${TAG}" >> "$GITHUB_OUTPUT"
+            {
+              echo "tags<<EOF"
+              echo "${REGISTRY}/${REPO}/paseo:${TAG}"
+              echo "${REGISTRY}/${REPO}/paseo:${TAG}-${BUILD_DATE}-${RUN_NUM}"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and push paseo
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile.paseo
+          platforms: linux/amd64,linux/arm64
+          push: true
+          pull: true
+          no-cache: ${{ github.event_name == 'schedule' || inputs.force_no_cache == true }}
+          build-args: |
+            BASE_IMAGE=${{ steps.meta.outputs.base_image }}
+            PASEO_VERSION=${{ needs.resolve-versions.outputs.paseo_version }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.resolve-versions.outputs.paseo_version }}

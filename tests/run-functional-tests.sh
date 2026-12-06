@@ -25,8 +25,10 @@ PRIVATE_MARKER="agent-sandbox-private-fixture-reached"
 CDP_VENV="/tmp/cdp-venv"
 MOLI_PUBLIC_TOKEN="ci-super-secret-token-12345"
 MOLI_PUBLIC_SITE="http://moli.localhost"
+PASEO_RELAY_PUBLIC_SITE="http://relay.localhost"
 CADDY_PORT="18080"
 PROXY_BASE="http://127.0.0.1:${CADDY_PORT}"
+ALL_PROFILES=(--profile multica --profile orca --profile paseo --profile paseo-relay)
 
 log() {
     printf '\n====================================================================\n[TEST] %s\n====================================================================\n' "$1"
@@ -98,6 +100,13 @@ public_compose() {
         docker compose -f examples/moli-public/docker-compose.yml "$@"
 }
 
+relay_public_compose() {
+    PASEO_RELAY_IMAGE=paseo-relay:local \
+    CADDY_EXT_NETWORK="${CADDY_NETWORK}" \
+    PASEO_RELAY_PUBLIC_SITE="${PASEO_RELAY_PUBLIC_SITE}" \
+        docker compose -f examples/paseo-relay/docker-compose.yml "$@"
+}
+
 standalone_compose() {
     local file="$1"
     shift
@@ -109,12 +118,13 @@ cleanup() {
     set +e
     if [ "${exit_code}" -ne 0 ]; then
         echo "--- Diagnostic logs before cleanup ---"
-        docker compose --profile multica --profile orca ps -a
-        for c in moli-browser "${FIXTURE_CONTAINER}" orca-remote-server moli-standalone moli-public "${CADDY_CONTAINER}" "${CONTROL_MOLI}" "${PRIVATE_FIXTURE}"; do
+        docker compose "${ALL_PROFILES[@]}" ps -a
+        for c in moli-browser "${FIXTURE_CONTAINER}" orca-remote-server paseo-server paseo-relay moli-standalone moli-public paseo-relay-public "${CADDY_CONTAINER}" "${CONTROL_MOLI}" "${PRIVATE_FIXTURE}"; do
             echo "--- ${c} ---"
             docker logs "${c}" 2>&1 | tail -n 50
         done
     fi
+    relay_public_compose down -v --remove-orphans >/dev/null 2>&1
     public_compose down -v --remove-orphans >/dev/null 2>&1
     docker rm -f "${CONTROL_MOLI}" "${PRIVATE_FIXTURE}" >/dev/null 2>&1
     docker rm -f "${CADDY_CONTAINER}" >/dev/null 2>&1
@@ -122,7 +132,7 @@ cleanup() {
     standalone_compose client-example.compose.yml down -v --remove-orphans >/dev/null 2>&1
     standalone_compose docker-compose.yml down -v --remove-orphans >/dev/null 2>&1
     docker rm -f "${FIXTURE_CONTAINER}" >/dev/null 2>&1
-    docker compose --profile multica --profile orca down -v --remove-orphans >/dev/null 2>&1
+    docker compose "${ALL_PROFILES[@]}" down -v --remove-orphans >/dev/null 2>&1
     exit "${exit_code}"
 }
 trap cleanup EXIT
@@ -132,7 +142,7 @@ trap cleanup EXIT
 # ==============================================================================
 log "Phase 1: Static & Syntax Validation"
 
-bash -n entrypoint.sh entrypoint-multica.sh entrypoint-orca.sh \
+bash -n entrypoint.sh entrypoint-multica.sh entrypoint-orca.sh entrypoint-paseo.sh \
     tests/run-functional-tests.sh tests/run-rootless-tests.sh scripts/rootless-fix-data-ownership.sh
 python3 -m py_compile tests/cdp_probe.py
 
@@ -153,6 +163,22 @@ ORCA_HOST_BIND=127.0.0.1
 ORCA_PORT=6768
 ORCA_PAIRING_ADDRESS=127.0.0.1
 ORCA_MOBILE_PAIRING=false
+PASEO_HOST_BIND=127.0.0.1
+PASEO_PORT=6767
+PASEO_WEB_UI_ENABLED=true
+PASEO_HOSTNAMES=
+PASEO_RELAY_ENABLED=false
+PASEO_RELAY_ENDPOINT=
+PASEO_RELAY_USE_TLS=
+PASEO_RELAY_PUBLIC_ENDPOINT=
+PASEO_RELAY_PUBLIC_USE_TLS=
+PASEO_RELAY_HOST_BIND=127.0.0.1
+PASEO_RELAY_PORT=4000
+PASEO_RELAY_ACCEPTORS=10
+PASEO_RELAY_CONNECTIONS_PER_ACCEPTOR=100
+PASEO_RELAY_INGRESS_BUDGET_BYTES=134217728
+PASEO_RELAY_CPUS=0.5
+PASEO_RELAY_MEMORY=512M
 AGENT_CPUS=2.0
 AGENT_MEMORY=4G
 MOLI_CPUS=1.0
@@ -160,29 +186,31 @@ MOLI_MEMORY=1G
 CDP_URL=http://172.28.0.10:9222
 EOF
 
-docker compose --profile multica --profile orca config --quiet
-docker compose -f docker-compose.yml -f docker-compose.rootless.yml --profile multica --profile orca config --quiet
+docker compose "${ALL_PROFILES[@]}" config --quiet
+docker compose -f docker-compose.yml -f docker-compose.rootless.yml "${ALL_PROFILES[@]}" config --quiet
 standalone_compose docker-compose.yml config --quiet
 standalone_compose client-example.compose.yml config --quiet
 public_compose config --quiet
+relay_public_compose config --quiet
 
 docker buildx build --check -f Dockerfile.agent .
 docker buildx build --check -f Dockerfile.moli .
+docker buildx build --check -f Dockerfile.paseo-relay .
 echo "[OK] Static & Compose syntax checks passed"
 
 # ==============================================================================
-# Phase 2: Prepare Persistent Directories & Build All 4 Images (full preset)
+# Phase 2: Prepare Persistent Directories & Build All 6 Images (full preset)
 # ==============================================================================
-log "Phase 2: Build All 4 Images (agent:full, multica, orca, moli-distroless)"
+log "Phase 2: Build All 6 Images (agent:full, multica, orca, paseo, moli-distroless, paseo-relay)"
 
 mkdir -p data/workspace data/mise data/mise-cache \
     data/state/gemini data/state/claude data/state/codex data/state/goose \
     data/state/pi data/state/agents data/state/multica \
-    data/state/multica-workspaces data/state/orca
+    data/state/multica-workspaces data/state/orca data/state/paseo
 sudo chown -R 1000:1000 data
 
-docker compose --profile multica --profile orca build
-echo "[OK] All 4 images built successfully"
+docker compose "${ALL_PROFILES[@]}" build
+echo "[OK] All 6 images built successfully"
 
 # The rootless permission-fix layer must only touch entries lacking other r/x bits (no ~/.local copy-up bloat)
 assert_small_layer() {
@@ -203,7 +231,8 @@ assert_small_layer() {
 }
 assert_small_layer agent-workstation:local "Permission fixes applied"
 assert_small_layer agent-multica:local "Multica permission fixes applied"
-docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | grep -E 'agent-|moli-' || true
+assert_small_layer agent-paseo:local "Paseo permission fixes applied"
+docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | grep -E 'agent-|moli-|paseo-relay' || true
 
 # ==============================================================================
 # Phase 3: Main Stack (agent + internal Distroless moli) Functional Tests
@@ -367,6 +396,151 @@ test "$(docker inspect -f '{{.State.Running}}' orca-remote-server)" = "true" \
 echo "[OK] Orca Remote Server startup verified"
 
 # ==============================================================================
+# Phase 5b: Paseo Server, Local Paseo Relay & Isolated Relay Handshake Tests
+# ==============================================================================
+log "Phase 5b: Paseo Server, Local Paseo Relay & Isolated Network Tests"
+
+assert_http_code() {
+    local desc="$1"
+    local expected="$2"
+    shift 2
+    local actual
+    actual="$(curl -s -o /tmp/ci-resp.body -w '%{http_code}' "$@")"
+    if [ "${actual}" != "${expected}" ]; then
+        echo "Response body: $(cat /tmp/ci-resp.body)"
+        fail "${desc}: expected HTTP ${expected}, got HTTP ${actual}"
+    fi
+    echo "[OK] ${desc} -> HTTP ${actual}"
+}
+
+assert_hardened_relay() {
+    local container="$1"
+    test "$(docker inspect -f '{{.State.Running}}' "${container}")" = "true" \
+        || fail "${container} is not running"
+    test "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "${container}")" = "true" \
+        || fail "${container} must run with a read-only root filesystem"
+    local tmpfs_val cfg_user
+    tmpfs_val="$(docker inspect -f '{{index .HostConfig.Tmpfs "/tmp"}}' "${container}")"
+    test -n "${tmpfs_val}" || fail "${container} must mount /tmp as tmpfs"
+    cfg_user="$(docker inspect -f '{{.Config.User}}' "${container}")"
+    test "${cfg_user}" = "10001:10001" \
+        || fail "${container} expected non-root user 10001:10001, got '${cfg_user}'"
+    docker exec "${container}" sh -c '
+        set -eu
+        test "$(id -u)" = "10001"
+        test ! -e /app/releases/COOKIE
+        grep -qE "^[0-9a-f]{40}$" /app/RELAY_COMMIT
+        # epmd 默认端口 4369 = 0x1111；RELEASE_DISTRIBUTION=none 时绝不能监听
+        if grep -qiE "^ *[0-9]+: [0-9A-Fa-f]+:1111 [0-9A-Fa-f]+:[0-9A-Fa-f]+ 0A " /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
+            echo "epmd port 4369 is listening!" >&2
+            exit 1
+        fi
+    ' || fail "${container} failed non-root / no-COOKIE / no-epmd checks"
+    echo "[OK] ${container} hardened (uid=10001, read-only rootfs, /tmp tmpfs, no COOKIE, no epmd 4369)"
+}
+
+# One-shot Paseo CLI & PATH isolation check (private Node must not pollute global PATH)
+docker compose --profile paseo run --rm -T --no-deps --entrypoint paseo paseo-server --version
+docker compose --profile paseo run --rm -T --no-deps --entrypoint sh paseo-server -c \
+    'printf "%s" "${PATH}" | grep -qv "paseo-runtime"' \
+    || fail "paseo-runtime leaked into global PATH"
+
+# Start paseo-server with no PASEO_PASSWORD -> must auto-generate 0600 password file and never log plaintext
+docker compose --profile paseo up -d paseo-server
+wait_http "paseo-server /api/health" "http://127.0.0.1:6767/api/health" 45
+
+# Note: on GitHub Actions rootful runners, runner UID is 1001 while container UID is 1000,
+# so reading a 0600 file written by UID 1000 requires sudo on the host.
+GEN_PW_FILE="data/state/paseo/.generated-password"
+sudo test -f "${GEN_PW_FILE}" || fail "paseo-server did not auto-generate ${GEN_PW_FILE}"
+GEN_PW_MODE="$(sudo stat -c '%a' "${GEN_PW_FILE}")"
+test "${GEN_PW_MODE}" = "600" || fail "${GEN_PW_FILE} mode expected 600, got ${GEN_PW_MODE}"
+GEN_PW="$(sudo cat "${GEN_PW_FILE}" | tr -d '\r\n')"
+test -n "${GEN_PW}" || fail "${GEN_PW_FILE} is empty"
+
+PASEO_LOGS="$(docker logs paseo-server 2>&1 || true)"
+printf '%s' "${PASEO_LOGS}" | grep -q "generated password stored at" \
+    || fail "paseo-server did not log generated password file notice"
+if printf '%s' "${PASEO_LOGS}" | grep -qF "${GEN_PW}"; then
+    fail "paseo-server printed plaintext generated password to container logs!"
+fi
+printf '%s' "${PASEO_LOGS}" | grep -q "relay: false" \
+    || fail "paseo-server did not default to relay: false"
+
+# Web UI, unauthenticated rejection (401), and authenticated /api/status (200)
+assert_http_code "Paseo Web UI /" "200" "http://127.0.0.1:6767/"
+grep -qiE '<!doctype html|<html' /tmp/ci-resp.body || fail "Paseo Web UI / did not return HTML"
+assert_http_code "Paseo /api/status (no auth)" "401" "http://127.0.0.1:6767/api/status"
+assert_http_code "Paseo /api/status (wrong password)" "401" \
+    -H "Authorization: Bearer wrong-password" "http://127.0.0.1:6767/api/status"
+assert_http_code "Paseo /api/status (auto-generated password)" "200" \
+    -H "Authorization: Bearer ${GEN_PW}" "http://127.0.0.1:6767/api/status"
+jq -e '.passwordConfigured == true' /tmp/ci-resp.body >/dev/null \
+    || fail "Paseo /api/status did not report passwordConfigured=true"
+
+# Verify explicit PASEO_PASSWORD env var overrides .generated-password
+PASEO_OVERRIDE_PW="ci-explicit-paseo-password-999"
+PASEO_PASSWORD="${PASEO_OVERRIDE_PW}" docker compose --profile paseo up -d --force-recreate paseo-server
+wait_http "paseo-server (override password)" "http://127.0.0.1:6767/api/health" 45
+assert_http_code "Paseo /api/status (old generated pw rejected)" "401" \
+    -H "Authorization: Bearer ${GEN_PW}" "http://127.0.0.1:6767/api/status"
+assert_http_code "Paseo /api/status (explicit PASEO_PASSWORD accepted)" "200" \
+    -H "Authorization: Bearer ${PASEO_OVERRIDE_PW}" "http://127.0.0.1:6767/api/status"
+echo "[OK] Paseo Server auto-generated password, override precedence, Web UI and /api/status auth verified"
+
+# Local paseo-relay hardening, endpoints & isolated network (paseo_relay_net only, NOT agent_net)
+docker compose --profile paseo-relay up -d paseo-relay
+wait_http "paseo-relay /health" "http://127.0.0.1:4000/health" 45
+assert_hardened_relay paseo-relay
+
+test "$(curl -sf http://127.0.0.1:4000/health)" = '{"status":"ok"}' \
+    || fail "paseo-relay /health returned unexpected payload"
+test "$(curl -sf http://127.0.0.1:4000/ready)" = '{"status":"ready"}' \
+    || fail "paseo-relay /ready returned unexpected payload"
+RELAY_METRICS="$(curl -sf http://127.0.0.1:4000/metrics)"
+printf '%s\n' "${RELAY_METRICS}" | grep -q '^paseo_relay_ready 1$' \
+    || fail "paseo-relay /metrics missing paseo_relay_ready 1"
+
+RELAY_NETS="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' paseo-relay | xargs)"
+printf '%s' "${RELAY_NETS}" | grep -q "paseo_relay_net" \
+    || fail "paseo-relay is not attached to paseo_relay_net (got: ${RELAY_NETS})"
+if printf '%s' "${RELAY_NETS}" | grep -q "agent_net"; then
+    fail "paseo-relay must NEVER be attached to agent_net (got: ${RELAY_NETS})"
+fi
+if docker compose exec -T agent getent hosts paseo-relay >/dev/null 2>&1; then
+    fail "agent must not be able to resolve isolated paseo-relay"
+fi
+if docker exec paseo-relay /app/bin/paseo_relay eval 'case :gen_tcp.connect(~c"172.28.0.10", 9222, [], 2000) do {:ok, _} -> System.halt(0); _ -> System.halt(1) end' >/dev/null 2>&1; then
+    fail "paseo-relay must not be able to reach internal moli on agent_net (172.28.0.10:9222)"
+fi
+echo "[OK] paseo-relay isolated on paseo_relay_net (no agent_net access, agent cannot resolve paseo-relay)"
+
+# Live handshake: connect paseo-server -> local paseo-relay over paseo_relay_net
+PASEO_PASSWORD="${PASEO_OVERRIDE_PW}" \
+PASEO_RELAY_ENABLED=true \
+PASEO_RELAY_ENDPOINT=paseo-relay:4000 \
+PASEO_RELAY_USE_TLS=false \
+    docker compose --profile paseo up -d --force-recreate paseo-server
+wait_http "paseo-server (with local relay)" "http://127.0.0.1:6767/api/health" 45
+
+RELAY_CONNECTED=false
+RELAY_WS_METRIC=""
+for _ in $(seq 1 30); do
+    RELAY_WS_METRIC="$(curl -sf http://127.0.0.1:4000/metrics | grep -E '^paseo_relay_active_(websockets|sessions) ' || true)"
+    WS_COUNT="$(printf '%s\n' "${RELAY_WS_METRIC}" | awk '/^paseo_relay_active_websockets /{print $2}')"
+    if [ -n "${WS_COUNT}" ] && awk -v n="${WS_COUNT}" 'BEGIN { exit !(n >= 1) }'; then
+        RELAY_CONNECTED=true
+        break
+    fi
+    sleep 1
+done
+echo "${RELAY_WS_METRIC}"
+summary_block "paseo-server -> local paseo-relay live handshake metrics" "${RELAY_WS_METRIC}"
+test "${RELAY_CONNECTED}" = "true" \
+    || fail "paseo-server did not establish an active WebSocket on local paseo-relay within 30s"
+echo "[OK] paseo-server <-> paseo-relay live WebSocket handshake verified (active_websockets >= 1)"
+
+# ==============================================================================
 # Phase 6: Standalone Distroless moli & Cross-Network Client (examples/moli-standalone/)
 # ==============================================================================
 log "Phase 6: Standalone Distroless moli & Cross-Network Client"
@@ -421,19 +595,6 @@ test "${MOLI_PUB_NETS}" = "${CADDY_NETWORK}" \
     || fail "moli-public must only be attached to ${CADDY_NETWORK}, got: ${MOLI_PUB_NETS}"
 echo "[OK] moli-public is attached only to ${CADDY_NETWORK}"
 
-assert_http_code() {
-    local desc="$1"
-    local expected="$2"
-    shift 2
-    local actual
-    actual="$(curl -s -o /tmp/ci-resp.body -w '%{http_code}' "$@")"
-    if [ "${actual}" != "${expected}" ]; then
-        echo "Response body: $(cat /tmp/ci-resp.body)"
-        fail "${desc}: expected HTTP ${expected}, got HTTP ${actual}"
-    fi
-    echo "[OK] ${desc} -> HTTP ${actual}"
-}
-
 assert_http_code "No auth token" "401" \
     -H "Host: moli.localhost" "${PROXY_BASE}/json/version"
 
@@ -484,6 +645,71 @@ WS_STATUS="$(ws_handshake "${PROXY_BASE}${WS_PATH}")"
 echo "WebSocket (no token): ${WS_STATUS}"
 printf '%s' "${WS_STATUS}" | grep -q " 401" || fail "WebSocket upgrade without token was not rejected with 401"
 echo "[OK] WebSocket upgrade auth & CSWSH checks passed"
+
+# ==============================================================================
+# Phase 7b: Public Paseo Relay + Real caddy-docker-proxy DMZ (examples/paseo-relay/)
+# ==============================================================================
+log "Phase 7b: Public Paseo Relay + caddy-docker-proxy DMZ"
+
+relay_public_compose up -d
+
+RELAY_PROXY_READY=false
+RELAY_PROXY_CODE="none"
+for _ in $(seq 1 45); do
+    RELAY_PROXY_CODE="$(curl -s -o /dev/null -w '%{http_code}' \
+        -H "Host: relay.localhost" "${PROXY_BASE}/health" || true)"
+    if [ "${RELAY_PROXY_CODE}" = "200" ]; then
+        RELAY_PROXY_READY=true
+        break
+    fi
+    sleep 1
+done
+if [ "${RELAY_PROXY_READY}" != "true" ]; then
+    docker exec "${CADDY_CONTAINER}" cat /config/caddy/Caddyfile.autosave 2>/dev/null || true
+    fail "caddy-docker-proxy did not become ready for relay.localhost (last HTTP ${RELAY_PROXY_CODE})"
+fi
+
+assert_hardened_relay paseo-relay-public
+
+RELAY_PUB_NETS="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' paseo-relay-public | xargs)"
+test "${RELAY_PUB_NETS}" = "${CADDY_NETWORK}" \
+    || fail "paseo-relay-public must only be attached to ${CADDY_NETWORK}, got: ${RELAY_PUB_NETS}"
+echo "[OK] paseo-relay-public is attached only to ${CADDY_NETWORK}"
+
+assert_http_code "Public relay /metrics blocked" "403" \
+    -H "Host: relay.localhost" "${PROXY_BASE}/metrics"
+assert_http_code "Public relay /metrics/subpath blocked" "403" \
+    -H "Host: relay.localhost" "${PROXY_BASE}/metrics/foo"
+assert_http_code "Public relay /health allowed" "200" \
+    -H "Host: relay.localhost" "${PROXY_BASE}/health"
+test "$(cat /tmp/ci-resp.body)" = '{"status":"ok"}' \
+    || fail "Public relay /health returned unexpected payload"
+assert_http_code "Public relay /ready allowed" "200" \
+    -H "Host: relay.localhost" "${PROXY_BASE}/ready"
+test "$(cat /tmp/ci-resp.body)" = '{"status":"ready"}' \
+    || fail "Public relay /ready returned unexpected payload"
+
+# Verify browser Origin is permitted on /ws and spoofed internal routing headers are stripped by Caddy
+RELAY_WS_STATUS="$(curl -s -i -N --http1.1 --max-time 5 \
+    -H "Host: relay.localhost" \
+    -H "Origin: https://app.paseo.sh" \
+    -H "x-paseo-rerouted: 1" \
+    -H "x-reroute-target: forged-node" \
+    -H "Connection: Upgrade" \
+    -H "Upgrade: websocket" \
+    -H "Sec-WebSocket-Version: 13" \
+    -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
+    "${PROXY_BASE}/ws?role=server&serverId=ci-caddy-ws-test" 2>/dev/null | head -n 1 || true)"
+echo "Public relay WebSocket (/ws with Origin): ${RELAY_WS_STATUS}"
+printf '%s' "${RELAY_WS_STATUS}" | grep -q " 101" \
+    || fail "Public relay WebSocket upgrade through Caddy did not return 101"
+
+CADDYFILE_LIVE="$(docker exec "${CADDY_CONTAINER}" cat /config/caddy/Caddyfile.autosave 2>/dev/null || true)"
+printf '%s' "${CADDYFILE_LIVE}" | grep -q -- "header_up -x-paseo-rerouted" \
+    || { echo "${CADDYFILE_LIVE}"; fail "Caddyfile missing header_up -x-paseo-rerouted"; }
+printf '%s' "${CADDYFILE_LIVE}" | grep -q -- "header_up -x-reroute-target" \
+    || { echo "${CADDYFILE_LIVE}"; fail "Caddyfile missing header_up -x-reroute-target"; }
+echo "[OK] Public Paseo Relay DMZ (/metrics 403, /health & /ready 200, /ws 101, internal headers stripped) verified"
 
 # ==============================================================================
 # Phase 8: moli-public --block-private-networks (SSRF) Enforcement via Real CDP Navigation
@@ -583,6 +809,7 @@ assert_rootful_guard() {
 assert_rootful_guard agent run --rm -T agent true
 assert_rootful_guard multica-edge --profile multica run --rm -T multica-edge
 assert_rootful_guard orca-server --profile orca run --rm -T orca-server
+assert_rootful_guard paseo-server --profile paseo run --rm -T paseo-server
 
 # Migration script must refuse on rootful Docker (chown 0:0 would hand files to real host root)
 OWNER_BEFORE="$(stat -c '%u:%g' data/workspace)"

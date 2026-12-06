@@ -47,7 +47,7 @@ check_mount_ownership() {
         /workspace
         "${HOME}/.gemini" "${HOME}/.claude" "${HOME}/.codex" "${HOME}/.config/goose"
         "${HOME}/.pi" "${HOME}/.agents" "${HOME}/.local/share/mise" "${HOME}/.cache/mise"
-        "${HOME}/.multica" "${HOME}/multica_workspaces_container" "${HOME}/.config/orca"
+        "${HOME}/.multica" "${HOME}/multica_workspaces_container" "${HOME}/.config/orca" "${HOME}/.paseo"
     )
     local problems=()
     local d probe foreign
