@@ -1,0 +1,234 @@
+#!/usr/bin/env bash
+# End-to-end functional tests for agent-sandbox under REAL Rootless Docker.
+# CI ONLY: overwrites .env and tears down stacks against the active Rootless Docker daemon.
+set -euo pipefail
+
+if [ "${CI:-}" != "true" ]; then
+    echo "[ABORT] tests/run-rootless-tests.sh is CI-only (it overwrites .env and runs 'docker compose down -v')." >&2
+    exit 2
+fi
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${ROOT_DIR}"
+
+FIXTURE_CONTAINER="ci-rootless-http-fixture"
+FIXTURE_MARKER="agent-sandbox-rootless-fixture-ok"
+HOST_UID="$(id -u)"
+HOST_GID="$(id -g)"
+
+log() {
+    printf '\n====================================================================\n[ROOTLESS TEST] %s\n====================================================================\n' "$1"
+}
+
+fail() {
+    printf '[FAIL] %s\n' "$1" >&2
+    exit 1
+}
+
+rc_compose() {
+    docker compose -f docker-compose.yml -f docker-compose.rootless.yml "$@"
+}
+
+cleanup() {
+    local exit_code=$?
+    set +e
+    if [ "${exit_code}" -ne 0 ]; then
+        echo "--- Diagnostic logs before cleanup ---"
+        rc_compose --profile multica --profile orca ps -a
+        for c in agent-workstation moli-browser orca-remote-server "${FIXTURE_CONTAINER}"; do
+            echo "--- ${c} ---"
+            docker logs "${c}" 2>&1 | tail -n 50
+        done
+    fi
+    docker rm -f "${FIXTURE_CONTAINER}" >/dev/null 2>&1
+    rc_compose --profile multica --profile orca down -v --remove-orphans >/dev/null 2>&1
+    exit "${exit_code}"
+}
+trap cleanup EXIT
+
+# ==============================================================================
+# Phase 1: Confirm Real Rootless Docker Daemon
+# ==============================================================================
+log "Phase 1: Verify Rootless Docker Daemon"
+
+SEC_OPTS="$(docker info --format '{{.SecurityOptions}}')"
+echo "SecurityOptions: ${SEC_OPTS}"
+printf '%s' "${SEC_OPTS}" | grep -q "rootless" \
+    || fail "Active Docker daemon is NOT running in rootless mode (DOCKER_HOST=${DOCKER_HOST:-unset})"
+echo "[OK] Confirmed Rootless Docker (host user=${HOST_UID}:${HOST_GID})"
+
+# Generate deterministic CI .env (full preset)
+cat > .env <<'EOF'
+CUSTOM_HOSTNAME=agent-rootless-01
+PUID=1000
+PGID=1000
+INSTALL_BUILD_TOOLS=false
+INSTALL_ANTIGRAVITY=true
+INSTALL_CLAUDE=true
+INSTALL_CODEX=true
+INSTALL_GOOSE=true
+INSTALL_PI=true
+MULTICA_SERVER_URL=https://api.multica.ai
+MULTICA_WORKSPACE_SLUG=
+ORCA_HOST_BIND=127.0.0.1
+ORCA_PORT=6768
+ORCA_PAIRING_ADDRESS=127.0.0.1
+ORCA_MOBILE_PAIRING=false
+AGENT_CPUS=2.0
+AGENT_MEMORY=4G
+MOLI_CPUS=1.0
+MOLI_MEMORY=1G
+CDP_URL=http://172.28.0.10:9222
+EOF
+
+rc_compose --profile multica --profile orca config --quiet
+
+# ==============================================================================
+# Phase 2: Create Host Data Dirs WITHOUT sudo chown & Build All 4 Images
+# ==============================================================================
+log "Phase 2: Create Data Dirs (no sudo) & Build All 4 Images"
+
+mkdir -p data/workspace data/mise data/mise-cache \
+    data/state/gemini data/state/claude data/state/codex data/state/goose \
+    data/state/pi data/state/agents data/state/multica \
+    data/state/multica-workspaces data/state/orca
+
+rc_compose --profile multica --profile orca build
+echo "[OK] All 4 images built under Rootless Docker"
+
+# ==============================================================================
+# Phase 3: Agent + Distroless moli Startup, Bidirectional File Ownership & CLIs
+# ==============================================================================
+log "Phase 3: Bidirectional File Ownership, zsh & All 5 CLIs under Rootless Docker"
+
+rc_compose up -d agent moli
+
+# Wait for Distroless moli CDP endpoint from inside agent
+MOLI_READY=false
+for _ in $(seq 1 45); do
+    if rc_compose exec -T agent curl -sf http://172.28.0.10:9222/json/version >/dev/null 2>&1; then
+        MOLI_READY=true
+        break
+    fi
+    sleep 1
+done
+test "${MOLI_READY}" = "true" || fail "Distroless moli did not become reachable from agent under Rootless Docker"
+
+# Verify Distroless moli invariants
+test "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' moli-browser)" = "true" \
+    || fail "moli-browser must have read-only rootfs"
+if docker exec moli-browser /bin/sh -c true >/dev/null 2>&1; then
+    fail "moli-browser must not contain /bin/sh (Distroless)"
+fi
+
+# Verify UID 0 inside user namespace maps to host user, HOME=/home/agent, zsh + CLIs work with cap_drop: ALL
+ZSH_OUT="$(rc_compose exec -T agent zsh -i -c '
+    set -euo pipefail
+    test "$(id -u)" = "0"
+    test "$(id -g)" = "0"
+    test "${HOME}" = "/home/agent"
+    cat /proc/self/uid_map
+    touch "${HOME}/.zsh_history"
+    mkdir -p "${HOME}/.local/state/mise"
+    mise --version
+    agy --version
+    test -f "${HOME}/.gemini/antigravity-cli/settings.json"
+    claude --version
+    test -L "${HOME}/.codex/packages"
+    codex --version
+    goose --version
+    pi --version
+    echo "hello from container" > /workspace/from-container.txt
+    git -C /workspace init -q
+    git -C /workspace config user.name "CI"
+    git -C /workspace config user.email "ci@example.com"
+    git -C /workspace add from-container.txt
+    git -C /workspace commit -q -m "container commit"
+' 2>&1)"
+echo "${ZSH_OUT}"
+if printf '%s' "${ZSH_OUT}" | grep -qi "Insecure completion-dependent directories"; then
+    fail "oh-my-zsh emitted compfix warning under Rootless UID 0"
+fi
+echo "[OK] zsh, oh-my-zsh, mise, and all 5 CLIs work under Rootless UID 0 with cap_drop: ALL"
+
+# Verify exact host ownership & direct host operations WITHOUT sudo
+OWNER_WS="$(stat -c '%u:%g' data/workspace/from-container.txt)"
+test "${OWNER_WS}" = "${HOST_UID}:${HOST_GID}" \
+    || fail "Container-created workspace file owner ${OWNER_WS} != host user ${HOST_UID}:${HOST_GID}"
+
+OWNER_AGY="$(stat -c '%u:%g' data/state/gemini/antigravity-cli/settings.json)"
+test "${OWNER_AGY}" = "${HOST_UID}:${HOST_GID}" \
+    || fail "Container-created state file owner ${OWNER_AGY} != host user ${HOST_UID}:${HOST_GID}"
+
+# Direct host edit, git status (no dubious ownership), host create, container edit, host delete — ZERO sudo
+echo "appended from host" >> data/workspace/from-container.txt
+git -C data/workspace status --short
+echo "hello from host" > data/workspace/from-host.txt
+
+rc_compose exec -T agent sh -c '
+    set -euo pipefail
+    grep -q "appended from host" /workspace/from-container.txt
+    grep -q "hello from host" /workspace/from-host.txt
+    echo "appended from container" >> /workspace/from-host.txt
+'
+
+grep -q "appended from container" data/workspace/from-host.txt
+rm -f data/workspace/from-container.txt data/workspace/from-host.txt
+rm -rf data/workspace/.git
+echo "[OK] Bidirectional host <-> container file read/write/git/delete succeeded with identical ownership (${HOST_UID}:${HOST_GID})"
+
+# Verify Distroless moli fetch under Rootless Docker
+MAIN_NET="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' moli-browser | xargs)"
+docker run -d --name "${FIXTURE_CONTAINER}" --network "${MAIN_NET}" \
+    --read-only --tmpfs /www --cap-drop ALL --security-opt no-new-privileges:true \
+    busybox:1.37 sh -c "echo '<html><body><h1>${FIXTURE_MARKER}</h1></body></html>' > /www/index.html && exec httpd -f -p 8080 -h /www"
+
+FETCH_OK=false
+for _ in 1 2 3 4 5; do
+    if FETCH_OUT="$(rc_compose exec -T moli /usr/local/bin/moli fetch --dump markdown --wait done "http://${FIXTURE_CONTAINER}:8080/" 2>&1)" \
+        && printf '%s' "${FETCH_OUT}" | grep -q "${FIXTURE_MARKER}"; then
+        FETCH_OK=true
+        break
+    fi
+    sleep 2
+done
+test "${FETCH_OK}" = "true" || { echo "${FETCH_OUT:-}"; fail "Distroless moli fetch failed under Rootless Docker"; }
+docker rm -f "${FIXTURE_CONTAINER}" >/dev/null
+echo "[OK] Distroless moli fetch verified under Rootless Docker"
+
+# ==============================================================================
+# Phase 4: Multica Edge & Orca Server under Rootless Docker
+# ==============================================================================
+log "Phase 4: Multica Edge & Orca Server under Rootless Docker"
+
+rc_compose --profile multica run --rm -T --entrypoint multica multica-edge version
+
+set +e
+MULTICA_OUT="$(timeout 120 rc_compose --profile multica run --rm -T multica-edge 2>&1)"
+MULTICA_RC=$?
+set -e
+echo "${MULTICA_OUT}"
+[ "${MULTICA_RC}" -ne 0 ] || fail "Unauthenticated multica-edge should exit non-zero"
+printf '%s' "${MULTICA_OUT}" | grep -q "Multica CLI is not authenticated" \
+    || fail "Unauthenticated multica-edge under Rootless Docker did not print login guidance (may have been blocked by uid_map guard)"
+echo "[OK] multica-edge passed uid_map guard and printed login guidance under Rootless Docker"
+
+rc_compose --profile orca run --rm -T --entrypoint orca-ide orca-server --version
+rc_compose --profile orca up -d orca-server
+ORCA_READY=false
+for _ in $(seq 1 30); do
+    if rc_compose logs orca-server 2>&1 | grep -qiE "pair|listening|6768"; then
+        ORCA_READY=true
+        break
+    fi
+    sleep 1
+done
+rc_compose logs orca-server | tail -n 20
+test "${ORCA_READY}" = "true" || fail "orca-server did not log startup/pairing output under Rootless Docker"
+
+# Verify any files written by orca-server under ./data/state/orca belong to host user (no sudo needed to read/delete)
+BAD_OWNERS="$(find data/state/orca -mindepth 1 \( ! -uid "${HOST_UID}" -o ! -gid "${HOST_GID}" \) 2>/dev/null || true)"
+test -z "${BAD_OWNERS}" || fail "Found orca state files not owned by host user ${HOST_UID}:${HOST_GID}: ${BAD_OWNERS}"
+echo "[OK] orca-server verified under Rootless Docker with matching host ownership"
+
+log "ALL ROOTLESS DOCKER FUNCTIONAL TESTS PASSED!"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end functional tests for agent-sandbox.
+# End-to-end functional tests for agent-sandbox (Rootful Docker).
 # CI ONLY: this script overwrites .env, chowns ./data and tears down running stacks.
 set -euo pipefail
 
@@ -37,29 +37,41 @@ fail() {
     exit 1
 }
 
-wait_healthy() {
-    local container="$1"
-    local timeout="${2:-60}"
+wait_http() {
+    local desc="$1"
+    local url="$2"
+    local timeout="${3:-45}"
     local elapsed=0
-    local status="unknown"
     while [ "${elapsed}" -lt "${timeout}" ]; do
-        status="$(docker inspect -f '{{.State.Health.Status}}' "${container}" 2>/dev/null || echo "missing")"
-        if [ "${status}" = "healthy" ]; then
-            echo "[OK] ${container} is healthy"
+        if curl -sf "${url}" >/dev/null 2>&1; then
+            echo "[OK] ${desc} is reachable (${url})"
             return 0
         fi
-        sleep 2
-        elapsed=$((elapsed + 2))
+        sleep 1
+        elapsed=$((elapsed + 1))
     done
-    docker logs "${container}" || true
-    fail "${container} did not become healthy within ${timeout}s (last status: ${status})"
+    fail "${desc} did not become reachable at ${url} within ${timeout}s"
 }
 
-assert_readonly_rootfs() {
+assert_distroless_moli() {
     local container="$1"
+    test "$(docker inspect -f '{{.State.Running}}' "${container}")" = "true" \
+        || fail "${container} is not running"
     test "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "${container}")" = "true" \
         || fail "${container} must run with a read-only root filesystem"
-    echo "[OK] ${container} has read-only rootfs"
+    local tmpfs_val
+    tmpfs_val="$(docker inspect -f '{{index .HostConfig.Tmpfs "/tmp"}}' "${container}")"
+    test -n "${tmpfs_val}" || fail "${container} must mount /tmp as tmpfs"
+    local cfg_user
+    cfg_user="$(docker inspect -f '{{.Config.User}}' "${container}")"
+    case "${cfg_user}" in
+        nonroot|nonroot:*|65532|65532:*) ;;
+        *) fail "${container} expected Distroless nonroot user (65532/nonroot), got '${cfg_user}'" ;;
+    esac
+    if docker exec "${container}" /bin/sh -c true >/dev/null 2>&1; then
+        fail "${container} contains /bin/sh — expected a Distroless image with no shell"
+    fi
+    echo "[OK] ${container} verified Distroless (user=${cfg_user}, no /bin/sh, read-only rootfs, /tmp tmpfs)"
 }
 
 public_compose() {
@@ -104,7 +116,9 @@ trap cleanup EXIT
 # ==============================================================================
 log "Phase 1: Static & Syntax Validation"
 
-bash -n entrypoint.sh entrypoint-multica.sh entrypoint-orca.sh tests/run-functional-tests.sh
+bash -n entrypoint.sh entrypoint-multica.sh entrypoint-orca.sh \
+    tests/run-functional-tests.sh tests/run-rootless-tests.sh
+python3 -m py_compile tests/cdp_probe.py
 
 # Generate a complete, deterministic CI .env (full preset) instead of appending duplicate keys
 cat > .env <<'EOF'
@@ -131,6 +145,7 @@ CDP_URL=http://172.28.0.10:9222
 EOF
 
 docker compose --profile multica --profile orca config --quiet
+docker compose -f docker-compose.yml -f docker-compose.rootless.yml --profile multica --profile orca config --quiet
 standalone_compose docker-compose.yml config --quiet
 standalone_compose client-example.compose.yml config --quiet
 public_compose config --quiet
@@ -142,7 +157,7 @@ echo "[OK] Static & Compose syntax checks passed"
 # ==============================================================================
 # Phase 2: Prepare Persistent Directories & Build All 4 Images (full preset)
 # ==============================================================================
-log "Phase 2: Build All 4 Images (agent:full, multica, orca, moli)"
+log "Phase 2: Build All 4 Images (agent:full, multica, orca, moli-distroless)"
 
 mkdir -p data/workspace data/mise data/mise-cache \
     data/state/gemini data/state/claude data/state/codex data/state/goose \
@@ -154,12 +169,23 @@ docker compose --profile multica --profile orca build
 echo "[OK] All 4 images built successfully"
 
 # ==============================================================================
-# Phase 3: Main Stack (agent + internal moli) Functional Tests
+# Phase 3: Main Stack (agent + internal Distroless moli) Functional Tests
 # ==============================================================================
-log "Phase 3: Main Stack (agent + internal moli) Functional Tests"
+log "Phase 3: Main Stack (agent + internal Distroless moli) Functional Tests"
 
 docker compose up -d agent moli
-wait_healthy moli-browser 60
+
+# Wait for Distroless moli CDP endpoint from inside agent (no container healthcheck on Distroless moli)
+MOLI_READY=false
+for _ in $(seq 1 45); do
+    if docker compose exec -T agent curl -sf http://172.28.0.10:9222/json/version >/dev/null 2>&1; then
+        MOLI_READY=true
+        break
+    fi
+    sleep 1
+done
+test "${MOLI_READY}" = "true" || fail "Internal moli did not become reachable from agent within 45s"
+assert_distroless_moli moli-browser
 
 docker compose exec -T agent zsh -c '
     set -euo pipefail
@@ -183,19 +209,14 @@ docker compose exec -T agent zsh -c '
 '
 echo "[OK] All 5 Coding Agent CLIs and runtime invariants verified"
 
-assert_readonly_rootfs moli-browser
-docker compose exec -T moli sh -c 'touch /tmp/rw-test-file && rm -f /tmp/rw-test-file'
-echo "[OK] moli /tmp tmpfs is writable"
-
 VERSION_JSON="$(docker compose exec -T agent curl -sf http://172.28.0.10:9222/json/version)"
 echo "${VERSION_JSON}" | jq .
 echo "${VERSION_JSON}" | jq -e '.webSocketDebuggerUrl | contains("172.28.0.10:9222")' >/dev/null \
     || fail "webSocketDebuggerUrl does not point to 172.28.0.10:9222"
 docker compose exec -T agent curl -sf http://172.28.0.10:9222/status | jq . >/dev/null
-echo "[OK] Internal moli CDP endpoints verified from agent"
+echo "[OK] Internal Distroless moli CDP endpoints verified from agent"
 
-# Smoke-test moli page rendering under read-only rootfs against a deterministic local HTTP fixture
-# attached to agent_net (no external dependency; also proves internal moli can reach in-stack dev servers)
+# Smoke-test Distroless moli page rendering under read-only rootfs against a deterministic local HTTP fixture
 MAIN_NET="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' moli-browser | xargs)"
 docker run -d --name "${FIXTURE_CONTAINER}" --network "${MAIN_NET}" \
     --read-only --tmpfs /www --cap-drop ALL --security-opt no-new-privileges:true \
@@ -203,7 +224,7 @@ docker run -d --name "${FIXTURE_CONTAINER}" --network "${MAIN_NET}" \
 
 FETCH_OK=false
 for attempt in 1 2 3 4 5; do
-    if FETCH_OUT="$(docker compose exec -T moli moli fetch --dump markdown --wait done "http://${FIXTURE_CONTAINER}:8080/" 2>&1)" \
+    if FETCH_OUT="$(docker compose exec -T moli /usr/local/bin/moli fetch --dump markdown --wait done "http://${FIXTURE_CONTAINER}:8080/" 2>&1)" \
         && printf '%s' "${FETCH_OUT}" | grep -q "${FIXTURE_MARKER}"; then
         FETCH_OK=true
         break
@@ -212,7 +233,7 @@ for attempt in 1 2 3 4 5; do
     sleep 2
 done
 test "${FETCH_OK}" = "true" || { echo "${FETCH_OUT:-}"; fail "moli fetch smoke test failed after 5 attempts"; }
-echo "[OK] moli fetch rendered local fixture on ${MAIN_NET}"
+echo "[OK] Distroless moli fetch rendered local fixture on ${MAIN_NET}"
 docker rm -f "${FIXTURE_CONTAINER}" >/dev/null
 
 # ==============================================================================
@@ -220,16 +241,13 @@ docker rm -f "${FIXTURE_CONTAINER}" >/dev/null
 # ==============================================================================
 log "Phase 4: Multica Edge Functional Tests"
 
-# One-shot CLI via explicit entrypoint (the documented login method)
 docker compose --profile multica run --rm -T --entrypoint multica multica-edge version
 
-# entrypoint-multica.sh gates startup on `multica auth status`; ensure the subcommand exists
 AUTH_HELP="$(docker compose --profile multica run --rm -T --entrypoint multica multica-edge auth --help 2>&1 || true)"
 echo "${AUTH_HELP}"
 printf '%s' "${AUTH_HELP}" | grep -qw "status" \
     || fail "'multica auth status' subcommand not found; entrypoint-multica.sh pre-flight check would be skipped"
 
-# Diagnostic: show raw `auth status` output and exit code on a fresh (unauthenticated) state dir
 set +e
 AUTH_STATUS_OUT="$(docker compose --profile multica run --rm -T --entrypoint multica multica-edge --profile container auth status 2>&1)"
 AUTH_STATUS_RC=$?
@@ -237,7 +255,6 @@ set -e
 echo "--- multica auth status (unauthenticated) rc=${AUTH_STATUS_RC} ---"
 echo "${AUTH_STATUS_OUT}"
 
-# Unauthenticated startup must print login guidance and exit non-zero (bounded by timeout)
 set +e
 MULTICA_OUT="$(timeout 120 docker compose --profile multica run --rm -T multica-edge 2>&1)"
 MULTICA_RC=$?
@@ -274,24 +291,24 @@ test "$(docker inspect -f '{{.State.Running}}' orca-remote-server)" = "true" \
 echo "[OK] Orca Remote Server startup verified"
 
 # ==============================================================================
-# Phase 6: Standalone moli & Cross-Network Client (examples/moli-standalone/)
+# Phase 6: Standalone Distroless moli & Cross-Network Client (examples/moli-standalone/)
 # ==============================================================================
-log "Phase 6: Standalone moli & Cross-Network Client"
+log "Phase 6: Standalone Distroless moli & Cross-Network Client"
 
 standalone_compose docker-compose.yml up -d
-wait_healthy moli-standalone 60
-assert_readonly_rootfs moli-standalone
+wait_http "moli-standalone" "http://172.29.0.10:9222/json/version" 45
+assert_distroless_moli moli-standalone
 
 CLIENT_JSON="$(standalone_compose client-example.compose.yml run --rm -T my-app)"
 echo "${CLIENT_JSON}" | jq .
 echo "${CLIENT_JSON}" | jq -e '.webSocketDebuggerUrl | contains("172.29.0.10:9222")' >/dev/null \
     || fail "Standalone moli client did not receive expected 172.29.0.10:9222 endpoint"
-echo "[OK] Standalone moli and cross-network client verified"
+echo "[OK] Standalone Distroless moli and cross-network client verified"
 
 # ==============================================================================
-# Phase 7: Public moli + Real caddy-docker-proxy Auth & CSWSH (examples/moli-public/)
+# Phase 7: Public Distroless moli + Real caddy-docker-proxy Auth & CSWSH (examples/moli-public/)
 # ==============================================================================
-log "Phase 7: Public moli + caddy-docker-proxy Reverse Proxy & Auth"
+log "Phase 7: Public Distroless moli + caddy-docker-proxy Reverse Proxy & Auth"
 
 docker network create --subnet "${CADDY_SUBNET}" "${CADDY_NETWORK}"
 docker run -d \
@@ -301,19 +318,11 @@ docker run -d \
     -v /var/run/docker.sock:/var/run/docker.sock:ro \
     lucaslorentz/caddy-docker-proxy:2.9-alpine
 
-# Healthy state also proves --block-private-networks / --http-max-* flags are accepted by moli
 public_compose up -d
-wait_healthy moli-public 60
-assert_readonly_rootfs moli-public
-
-MOLI_PUB_NETS="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' moli-public | xargs)"
-test "${MOLI_PUB_NETS}" = "${CADDY_NETWORK}" \
-    || fail "moli-public must only be attached to ${CADDY_NETWORK}, got: ${MOLI_PUB_NETS}"
-echo "[OK] moli-public is attached only to ${CADDY_NETWORK}"
 
 PROXY_READY=false
 CODE="none"
-for _ in $(seq 1 30); do
+for _ in $(seq 1 45); do
     CODE="$(curl -s -o /dev/null -w '%{http_code}' \
         -H "Host: moli.localhost" \
         -H "Authorization: Bearer ${MOLI_PUBLIC_TOKEN}" \
@@ -328,6 +337,13 @@ if [ "${PROXY_READY}" != "true" ]; then
     docker exec "${CADDY_CONTAINER}" cat /config/caddy/Caddyfile.autosave 2>/dev/null || true
     fail "caddy-docker-proxy did not become ready for moli.localhost (last HTTP ${CODE})"
 fi
+
+assert_distroless_moli moli-public
+
+MOLI_PUB_NETS="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' moli-public | xargs)"
+test "${MOLI_PUB_NETS}" = "${CADDY_NETWORK}" \
+    || fail "moli-public must only be attached to ${CADDY_NETWORK}, got: ${MOLI_PUB_NETS}"
+echo "[OK] moli-public is attached only to ${CADDY_NETWORK}"
 
 assert_http_code() {
     local desc="$1"
@@ -370,7 +386,6 @@ WS_URL="$(jq -r '.webSocketDebuggerUrl' /tmp/ci-resp.body)"
 WS_PATH="/${WS_URL#ws://*/}"
 echo "Upstream webSocketDebuggerUrl: ${WS_URL} -> rewritten path: ${WS_PATH}"
 
-# WebSocket upgrade through Caddy using the documented "rewrite host + ?token=" pattern
 ws_handshake() {
     curl -s -i -N --http1.1 --max-time 5 \
         -H "Host: moli.localhost" \
@@ -402,27 +417,16 @@ log "Phase 8: moli-public --block-private-networks Enforcement"
 python3 -m venv "${CDP_VENV}"
 "${CDP_VENV}/bin/pip" install --quiet --disable-pip-version-check websocket-client==1.8.0
 
-# Private-IP HTTP fixture on caddy_ext (same network moli-public lives on)
 docker run -d --name "${PRIVATE_FIXTURE}" --network "${CADDY_NETWORK}" --ip "${PRIVATE_FIXTURE_IP}" \
     --read-only --tmpfs /www --cap-drop ALL --security-opt no-new-privileges:true \
     busybox:1.37 sh -c "echo '<html><head><title>${PRIVATE_MARKER}</title></head><body><h1>${PRIVATE_MARKER}</h1></body></html>' > /www/index.html && exec httpd -f -p 8080 -h /www"
 
-# Control moli: same image, same network, WITHOUT --block-private-networks.
-# Proves the probe and moli navigation work, so a "blocked" result on moli-public is meaningful.
 docker run -d --name "${CONTROL_MOLI}" --network "${CADDY_NETWORK}" --ip "${CONTROL_MOLI_IP}" \
     --read-only --tmpfs /tmp:size=256m,noexec,nosuid --shm-size 512m \
     --cap-drop ALL --security-opt no-new-privileges:true \
     moli-browser:local serve --host "${CONTROL_MOLI_IP}" --port 9222
 
-CONTROL_READY=false
-for _ in $(seq 1 30); do
-    if curl -sf "http://${CONTROL_MOLI_IP}:9222/json/version" >/dev/null; then
-        CONTROL_READY=true
-        break
-    fi
-    sleep 1
-done
-test "${CONTROL_READY}" = "true" || fail "Control moli did not become reachable at ${CONTROL_MOLI_IP}:9222"
+wait_http "control moli" "http://${CONTROL_MOLI_IP}:9222/json/version" 30
 
 probe_control() {
     "${CDP_VENV}/bin/python" tests/cdp_probe.py --http-base "http://${CONTROL_MOLI_IP}:9222" "$@"
@@ -436,7 +440,6 @@ show_probe() {
     printf '%s' "$2" | jq -c '{navigate, evaluateError, probeError, text: (.text // "" | .[0:300])}' 2>/dev/null || printf '%s\n' "$2"
 }
 
-# 8.1 RFC1918 private address (container on the same Docker network)
 PRIVATE_URL="http://${PRIVATE_FIXTURE_IP}:8080/"
 CONTROL_PRIV="$(probe_control --url "${PRIVATE_URL}" --expect "${PRIVATE_MARKER}")" \
     || { show_probe "control -> ${PRIVATE_URL}" "${CONTROL_PRIV}"; fail "CDP probe against control moli failed"; }
@@ -452,7 +455,6 @@ if printf '%s' "${PUBLIC_PRIV}" | grep -q "${PRIVATE_MARKER}"; then
 fi
 echo "[OK] moli-public blocked RFC1918 target ${PRIVATE_URL}"
 
-# 8.2 Loopback (moli-public's own CDP endpoint on 127.0.0.1:9222)
 LOOPBACK_URL="http://127.0.0.1:9222/json/version"
 PUBLIC_LOOP="$(probe_public --url "${LOOPBACK_URL}" --expect "webSocketDebuggerUrl")" \
     || { show_probe "moli-public -> ${LOOPBACK_URL}" "${PUBLIC_LOOP}"; fail "CDP probe (loopback) failed"; }
@@ -462,7 +464,6 @@ if printf '%s' "${PUBLIC_LOOP}" | grep -q "webSocketDebuggerUrl"; then
 fi
 echo "[OK] moli-public blocked loopback target ${LOOPBACK_URL}"
 
-# 8.3 Link-local cloud metadata endpoint (Azure IMDS is reachable on GitHub-hosted runners)
 METADATA_URL="http://169.254.169.254/metadata/instance?api-version=2021-02-01"
 CONTROL_META="$(probe_control --url "${METADATA_URL}" --wait 6 || true)"
 show_probe "control -> ${METADATA_URL}" "${CONTROL_META}"
@@ -481,4 +482,30 @@ else
     echo "[WARN] Control moli got no response from ${METADATA_URL} on this runner; metadata check is inconclusive (not counted as pass)"
 fi
 
-log "ALL FUNCTIONAL TESTS PASSED!"
+# ==============================================================================
+# Phase 9: Rootful UID 0 Safety Guard (misuse of docker-compose.rootless.yml)
+# ==============================================================================
+log "Phase 9: Rootful UID 0 Safety Guard"
+
+assert_rootful_guard() {
+    local svc="$1"
+    shift
+    local out rc=0
+    set +e
+    out="$(timeout 30 docker compose -f docker-compose.yml -f docker-compose.rootless.yml "$@" 2>&1)"
+    rc=$?
+    set -e
+    echo "--- rootful guard (${svc}) rc=${rc} ---"
+    echo "${out}"
+    [ "${rc}" -ne 124 ] || fail "${svc} hung instead of refusing rootful UID 0 startup"
+    [ "${rc}" -ne 0 ] || fail "${svc} must refuse to start with docker-compose.rootless.yml on rootful Docker"
+    printf '%s' "${out}" | grep -q "Refusing to start as UID 0 in a rootful Docker daemon" \
+        || fail "${svc} did not print expected rootful UID 0 refusal message"
+    echo "[OK] ${svc} refused rootful UID 0 startup"
+}
+
+assert_rootful_guard agent run --rm -T agent true
+assert_rootful_guard multica-edge --profile multica run --rm -T multica-edge
+assert_rootful_guard orca-server --profile orca run --rm -T orca-server
+
+log "ALL ROOTFUL FUNCTIONAL TESTS PASSED!"

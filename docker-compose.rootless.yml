@@ -1,0 +1,28 @@
+# Rootless Docker 覆盖配置：
+# 在 Rootless Docker 下，容器内 UID 0 直接映射到宿主机当前普通用户，
+# 使 ./data/workspace 与 ./data/state/* 等挂载目录在容器内外保持完全一致的文件属主。
+#
+# 使用方式：
+#   docker compose -f docker-compose.yml -f docker-compose.rootless.yml up -d
+#
+# 安全说明：
+# - 严禁在普通 Rootful Docker 下使用本文件；entrypoint.sh 会检查 /proc/self/uid_map，
+#   若发现容器 UID 0 映射到宿主机真实 root (0) 将直接拒绝启动。
+# - moli 浏览器无宿主机目录挂载且以 Distroless nonroot (65532) 运行，无需覆盖。
+# - 已知限制：Claude Code 在 UID 0 下禁止 --dangerously-skip-permissions（交互模式不受影响）。
+
+x-rootless-user: &rootless-user
+  user: "0:0"
+  environment:
+    HOME: /home/agent
+    ZSH_DISABLE_COMPFIX: "true"
+
+services:
+  agent:
+    <<: *rootless-user
+
+  multica-edge:
+    <<: *rootless-user
+
+  orca-server:
+    <<: *rootless-user

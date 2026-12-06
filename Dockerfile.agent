@@ -52,11 +52,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # 2. 创建非 root 用户（默认 Shell 为 zsh）与基础持久化挂载点
+# 顶层主目录与 XDG 目录归属 ${PUID}:0 且权限 0775，兼顾 Rootful (1000:1000) 与 Rootless (user: 0:0 + cap_drop: ALL)
 RUN groupadd -g "${PGID}" "${APP_USER}" \
     && useradd -m -u "${PUID}" -g "${PGID}" -s /usr/bin/zsh "${APP_USER}" \
     && mkdir -p /workspace \
         "${APP_HOME}/.local/bin" \
         "${APP_HOME}/.local/share/mise" \
+        "${APP_HOME}/.local/state" \
         "${APP_HOME}/.cache/mise" \
         "${APP_HOME}/.config/mise" \
         "${APP_HOME}/.agents" \
@@ -65,7 +67,21 @@ RUN groupadd -g "${PGID}" "${APP_USER}" \
         "${APP_HOME}/.claude" \
         "${APP_HOME}/.codex" \
         "${APP_HOME}/.pi" \
-    && chown -R "${PUID}:${PGID}" /workspace "${APP_HOME}"
+    && chown -R "${PUID}:${PGID}" /workspace "${APP_HOME}" \
+    && chown "${PUID}:0" \
+        "${APP_HOME}" \
+        "${APP_HOME}/.local" \
+        "${APP_HOME}/.local/share" \
+        "${APP_HOME}/.local/state" \
+        "${APP_HOME}/.cache" \
+        "${APP_HOME}/.config" \
+    && chmod 0775 \
+        "${APP_HOME}" \
+        "${APP_HOME}/.local" \
+        "${APP_HOME}/.local/share" \
+        "${APP_HOME}/.local/state" \
+        "${APP_HOME}/.cache" \
+        "${APP_HOME}/.config"
 
 # 3. 仅安装 mise 本体，不预装语言运行时
 RUN curl -fsSL https://mise.run | MISE_INSTALL_PATH=/usr/local/bin/mise sh \
@@ -131,6 +147,9 @@ RUN if [ "${INSTALL_PI}" = "true" ]; then \
         rm -rf /tmp/mise-pi-cache /tmp/npm-pi-cache; \
         pi --version; \
     fi
+
+# 确保镜像内已安装的 CLI 与配置对 Rootless 模式下的 UID 0（无 CAP_DAC_OVERRIDE）可读可执行
+RUN chmod -R a+rX "${APP_HOME}/.local" "${APP_HOME}/.oh-my-zsh" "${APP_HOME}/.zshrc" "${APP_HOME}/.config"
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["sleep", "infinity"]

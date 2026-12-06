@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   e2e-tests:
-    name: End-to-End Functional Tests (linux/amd64, full preset)
+    name: End-to-End Functional Tests (Rootful, linux/amd64, full preset)
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
@@ -32,5 +32,78 @@ jobs:
           docker compose version
           docker buildx version
 
-      - name: Run full functional test suite
+      - name: Run full functional test suite (Rootful)
         run: bash ./tests/run-functional-tests.sh
+
+  rootless-tests:
+    name: Rootless Docker Functional Tests (linux/amd64, full preset)
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up and start Rootless Docker daemon
+        run: |
+          set -euxo pipefail
+          # Stop system rootful daemon to avoid competing for resources/subnets
+          sudo systemctl stop docker.service docker.socket || true
+
+          # Allow unprivileged user namespaces on Ubuntu 24.04
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo sysctl -w user.max_user_namespaces=28633 || true
+
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            uidmap slirp4netns fuse-overlayfs dbus-user-session
+
+          if ! grep -q "^$(id -un):" /etc/subuid; then
+            sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$(id -un)"
+          fi
+          grep "^$(id -un):" /etc/subuid /etc/subgid
+
+          # Ensure dockerd-rootless.sh is available (apt package or official static extras tarball)
+          if ! command -v dockerd-rootless.sh >/dev/null 2>&1; then
+            if ! sudo apt-get install -y --no-install-recommends docker-ce-rootless-extras; then
+              DOCKER_VER="$(docker version --format '{{.Client.Version}}' | sed 's/+.*//')"
+              mkdir -p "${HOME}/bin"
+              curl -fsSL "https://download.docker.com/linux/static/stable/x86_64/docker-rootless-extras-${DOCKER_VER}.tgz" \
+                | tar -xz --strip-components=1 -C "${HOME}/bin"
+              export PATH="${HOME}/bin:${PATH}"
+              echo "${HOME}/bin" >> "${GITHUB_PATH}"
+            fi
+          fi
+
+          # Start rootless dockerd directly (avoids systemd --user D-Bus issues in headless CI)
+          ROOTLESS_RUN="/tmp/docker-rootless-run"
+          mkdir -p "${ROOTLESS_RUN}"
+          chmod 700 "${ROOTLESS_RUN}"
+          export XDG_RUNTIME_DIR="${ROOTLESS_RUN}"
+          nohup dockerd-rootless.sh > /tmp/dockerd-rootless.log 2>&1 < /dev/null &
+
+          DOCKER_SOCK="unix://${ROOTLESS_RUN}/docker.sock"
+          echo "XDG_RUNTIME_DIR=${ROOTLESS_RUN}" >> "${GITHUB_ENV}"
+          echo "DOCKER_HOST=${DOCKER_SOCK}" >> "${GITHUB_ENV}"
+
+          for _ in $(seq 1 30); do
+            if DOCKER_HOST="${DOCKER_SOCK}" docker info >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          if ! DOCKER_HOST="${DOCKER_SOCK}" docker info >/dev/null 2>&1; then
+            cat /tmp/dockerd-rootless.log || true
+            exit 1
+          fi
+          DOCKER_HOST="${DOCKER_SOCK}" docker version
+          DOCKER_HOST="${DOCKER_SOCK}" docker compose version
+          DOCKER_HOST="${DOCKER_SOCK}" docker info --format 'SecurityOptions: {{.SecurityOptions}}'
+          DOCKER_HOST="${DOCKER_SOCK}" docker info --format '{{.SecurityOptions}}' | grep -q "rootless"
+
+      - name: Run Rootless Docker functional test suite
+        run: bash ./tests/run-rootless-tests.sh
+
+      - name: Dump rootless dockerd log on failure
+        if: failure()
+        run: tail -n 100 /tmp/dockerd-rootless.log || true

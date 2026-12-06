@@ -33,6 +33,7 @@ RUN set -eux; \
     fi; \
     tar -xzf "/tmp/orca-dl/orca-server-linux-${ORCA_ARCH}.tar.gz" -C /opt/orca-server --strip-components=1; \
     chown -R "${APP_USER}:${APP_USER}" /opt/orca-server "${ORCA_USER_DATA_PATH}"; \
+    chmod -R a+rX /opt/orca-server; \
     rm -rf /tmp/orca-dl; \
     /opt/orca-server/bin/orca-ide --version
 

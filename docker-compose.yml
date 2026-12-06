@@ -5,7 +5,7 @@ x-common-runtime: &common-runtime
     - .env
   depends_on:
     moli:
-      condition: service_healthy
+      condition: service_started
   networks:
     - agent_net
   security_opt:
@@ -146,12 +146,7 @@ services:
           cpus: "${MOLI_CPUS:-1.0}"
           memory: "${MOLI_MEMORY:-1G}"
     # pids_limit: 256
-    healthcheck:
-      test: ["CMD", "curl", "-sf", "http://172.28.0.10:9222/json/version"]
-      interval: 15s
-      timeout: 5s
-      retries: 3
-      start_period: 5s
+    # Distroless 镜像不含 sh/curl，已移除容器内 healthcheck
 
 # 必须与 services 顶格对齐，不能有前导空格
 networks:

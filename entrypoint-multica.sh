@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# 先执行底座守卫与基础初始化（防止 Rootful Docker 下误以 UID 0 启动 multica）
+/usr/local/bin/entrypoint.sh true
+
 MULTICA_PROFILE=(--profile container)
 
 print_login_guidance() {

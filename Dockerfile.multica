@@ -7,6 +7,7 @@ LABEL org.opencontainers.image.title="Multica Edge Runtime"
 # 底座镜像末尾已处于非 root (agent) 用户，直接以当前用户安装
 RUN mkdir -p "${APP_HOME}/.multica" "${APP_HOME}/multica_workspaces_container" \
     && curl -fsSL https://raw.githubusercontent.com/multica-ai/multica/main/scripts/install.sh | bash \
+    && chmod -R a+rX "${APP_HOME}/.local" \
     && multica version
 
 COPY --chmod=755 entrypoint-multica.sh /usr/local/bin/entrypoint-multica.sh

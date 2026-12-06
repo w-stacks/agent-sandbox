@@ -26,25 +26,50 @@ RUN set -eux; \
     fi; \
     chmod +x /out/moli
 
-FROM debian:trixie-slim
-
-LABEL org.opencontainers.image.title="Moli Headless CDP Browser"
+# Stage 2: 在同源 Debian 13 (trixie) 中准备 fontconfig 字体与缓存，并按 ldd 自动收集 moli 所需动态库（兼容 amd64/arm64）
+FROM debian:trixie-slim AS deps
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    curl \
     fontconfig \
     fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd -m -u 10001 -s /usr/sbin/nologin moli
+    && fc-cache -f -v
 
+COPY --from=builder /out/moli /tmp/moli
+
+RUN set -eux; \
+    mkdir -p /rootfs/etc /rootfs/usr/share /rootfs/var/cache; \
+    cp -a /etc/fonts /rootfs/etc/fonts; \
+    cp -a /usr/share/fonts /rootfs/usr/share/fonts; \
+    cp -a /var/cache/fontconfig /rootfs/var/cache/fontconfig; \
+    ldd /tmp/moli; \
+    ldd /tmp/moli | awk '/=> \// {print $3}' | sort -u | while read -r lib; do \
+        base="$(basename "${lib}")"; \
+        case "${base}" in \
+            libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|librt.so.*|libgcc_s.so.*|libstdc++.so.*|ld-linux*) \
+                continue \
+                ;; \
+        esac; \
+        dest_dir="$(dirname "${lib}")"; \
+        case "${dest_dir}" in \
+            /lib/*) dest_dir="/usr${dest_dir}" ;; \
+        esac; \
+        mkdir -p "/rootfs${dest_dir}"; \
+        cp -L "${lib}" "/rootfs${dest_dir}/${base}"; \
+    done
+
+# Stage 3: Google Distroless Debian 13 nonroot（无 shell / 无包管理器 / 默认 UID 65532）
+FROM gcr.io/distroless/cc-debian13:nonroot
+
+LABEL org.opencontainers.image.title="Moli Headless CDP Browser (Distroless)"
+
+COPY --from=deps /rootfs/ /
 COPY --from=builder /out/moli /usr/local/bin/moli
 
-# 在最终运行镜像内校验所有动态库依赖完整且可执行
-RUN moli --help >/dev/null
+# 在最终 Distroless 运行镜像内以 exec 形式直接校验动态库依赖完整且可执行
+RUN ["/usr/local/bin/moli", "--help"]
 
-USER moli
 EXPOSE 9222
 
-ENTRYPOINT ["moli"]
+ENTRYPOINT ["/usr/local/bin/moli"]
 CMD ["serve", "--host", "0.0.0.0", "--port", "9222"]
