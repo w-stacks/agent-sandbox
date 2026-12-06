@@ -21,7 +21,7 @@ Built on **Debian 13 (`trixie-slim`)**, the project uses a decoupled **4-image a
 | `examples/moli-standalone/` | Standalone `moli` stack (template) | Reuses `moli` image | Independent `moli` on dedicated `moli_net` (`172.29.0.0/24`, fixed IP `172.29.0.10`) + cross-network client example |
 | `examples/moli-public/` | External DMZ stack (template) | Reuses `moli` image | Public-facing CDP endpoint attached only to `caddy_ext`, authenticated via `caddy-docker-proxy` labels (CI-tested reference for `../moli-public/` deployments) |
 | `.github/workflows/build-images.yml` | Multi-arch GHCR packages | — | Scheduled and manual `linux/amd64` + `linux/arm64` builds with OCI repository-link labels, gated by functional tests |
-| `.github/workflows/functional-tests.yml` + `tests/run-functional-tests.sh` | — (no push) | — | End-to-end functional tests on push/PR/dispatch and as Stage 0 pre-publish gate (`workflow_call`). **CI-only** script |
+| `.github/workflows/functional-tests.yml` + `tests/run-functional-tests.sh` + `tests/cdp_probe.py` | — (no push) | — | End-to-end functional tests on push/PR/dispatch and as Stage 0 pre-publish gate (`workflow_call`). **CI-only** script; `cdp_probe.py` is a minimal CDP client (websocket-client) used to verify `--block-private-networks` |
 
 ### 1.2 Network and Security Boundaries (Non-Negotiable Rules)
 
@@ -164,7 +164,7 @@ docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' moli-browser   # expect: true
 docker compose --profile multica run --rm --entrypoint multica multica-edge version
 ```
 
-> Full end-to-end coverage (all 4 images, `examples/moli-standalone`, `examples/moli-public` behind a real `caddy-docker-proxy`) runs in GitHub Actions via `.github/workflows/functional-tests.yml`. When changing any Dockerfile, entrypoint, Compose file, or example, update `tests/run-functional-tests.sh` and the README(s) (`README.md` + `README.zh-CN.md`) together, and only document behavior that the test suite verifies.
+> Full end-to-end coverage (all 4 images, `examples/moli-standalone`, `examples/moli-public` behind a real `caddy-docker-proxy`, and `--block-private-networks` enforcement against RFC1918 / loopback / `169.254.169.254` compared to a control `moli`) runs in GitHub Actions via `.github/workflows/functional-tests.yml`. When changing any Dockerfile, entrypoint, Compose file, or example, update `tests/run-functional-tests.sh` and the README(s) (`README.md` + `README.zh-CN.md`) together, and only document behavior that the test suite verifies.
 
 ---
 

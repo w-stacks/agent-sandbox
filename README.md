@@ -252,7 +252,7 @@ Do **not** attach the internal `moli` container to a reverse-proxy network. Inst
 
 Security controls enforced in [`examples/moli-public/docker-compose.yml`](./examples/moli-public/docker-compose.yml):
 - **Strict network isolation:** Attached only to `caddy_ext` (never `agent_net` or `moli_net`).
-- **SSRF & DoS protection:** Runs `moli serve` with `--block-private-networks`, `--http-max-total-connections`, and `--http-max-concurrent`.
+- **SSRF & DoS protection:** Runs `moli serve` with `--block-private-networks`, `--http-max-total-connections`, and `--http-max-concurrent`. CI verifies via real CDP navigation that private-network blocking rejects RFC1918 addresses, loopback (`127.0.0.1`), and the link-local cloud metadata endpoint (`169.254.169.254`) with `net::ERR_FAILED`, while an otherwise identical control `moli` without the flag can reach them. The connection caps are configured but not load-tested.
 - **CSWSH mitigation:** Caddy rejects any request carrying an `Origin` header with `HTTP 403`.
 - **Token authentication:** Caddy requires either `Authorization: Bearer <token>` or `?token=<token>` (for CDP WebSocket clients that cannot set custom headers), returning `HTTP 401` otherwise.
 - **`moli v1.1.28+` Host header compatibility:** Caddy rewrites `header_up Host 127.0.0.1:9222` dynamically without hardcoding WebSocket UUIDs.
@@ -347,6 +347,7 @@ Triggered automatically on every `push` to `main`, `pull_request`, manual `workf
 - `orca-server`: `orca-ide --version` and live startup/pairing output.
 - Standalone `moli`: `examples/moli-standalone/` dedicated `moli_net` + cross-network client access.
 - Public `moli-public`: `examples/moli-public/` behind a live `lucaslorentz/caddy-docker-proxy` instance verifying read-only rootfs, strict `caddy_ext`-only network isolation, HTTP `401` (missing/wrong Bearer or Query token), `403` (`Origin` header with a valid token), `200` (valid Bearer & Query tokens), and WebSocket upgrades through Caddy (`101` with `?token=`, `403` with `Origin`, `401` without token).
+- `--block-private-networks` enforcement: [`tests/cdp_probe.py`](./tests/cdp_probe.py) drives real CDP navigation (`Target.createTarget` → `Page.navigate` → `Runtime.evaluate`) against a control `moli` without the flag and against `moli-public` through Caddy. The control must render an RFC1918 fixture and reach `169.254.169.254` (so the check is never vacuous); `moli-public` must fail all of: RFC1918 fixture, its own loopback CDP endpoint, and the cloud metadata endpoint.
 
 ### 2. Automated & Manual Multi-Arch Builds (`.github/workflows/build-images.yml`)
 

@@ -252,7 +252,7 @@ networks:
 
 [`examples/moli-public/docker-compose.yml`](./examples/moli-public/docker-compose.yml) 内置以下安全防护：
 - **严格网络隔离：** 仅连接 `caddy_ext`，绝不接入 `agent_net` 或 `moli_net`。
-- **SSRF 与连接数限流：** 启动命令强制开启 `--block-private-networks`、`--http-max-total-connections` 与 `--http-max-concurrent`。
+- **SSRF 与连接数限流：** 启动命令强制开启 `--block-private-networks`、`--http-max-total-connections` 与 `--http-max-concurrent`。CI 通过真实 CDP 导航验证：内网拦截会以 `net::ERR_FAILED` 拒绝 RFC1918 地址、本机回环（`127.0.0.1`）与链路本地云元数据地址（`169.254.169.254`），而未开启该参数的对照 `moli` 可以访问这些地址。连接数上限仅做了配置，未做压力测试。
 - **防跨站 WebSocket 劫持（CSWSH）：** Caddy 拦截所有携带 `Origin` 请求头的访问，直接返回 `HTTP 403`。
 - **双模式 Token 认证：** 同时支持 `Authorization: Bearer <token>` 请求头与 `?token=<token>` 查询参数（兼容不便自定义 Header 的 CDP WebSocket 客户端），未通过认证返回 `HTTP 401`。
 - **适配 `moli v1.1.28+` 严格 Host 校验：** Caddy 自动注入 `header_up Host 127.0.0.1:9222`，且不硬编码任何静态 WebSocket UUID。
@@ -347,6 +347,7 @@ echo "wss://moli.example.com${WS_PATH}?token=<your-token>"
 - `orca-server`：`orca-ide --version` 及服务端启动与配对日志输出。
 - 独立 `moli`：`examples/moli-standalone/` 独立 `moli_net` 网络与跨网络客户端容器访问。
 - 公网 `moli-public`：使用真实 `lucaslorentz/caddy-docker-proxy` 容器拉起 `examples/moli-public/`，校验只读根文件系统与仅挂载 `caddy_ext` 网络；实测无 Token / 错误 Bearer 或 Query Token 返回 `401`、合法 Token 携带 `Origin` 头返回 `403`、Bearer 与 Query Token 返回 `200`，以及经 Caddy 的 WebSocket 升级（`?token=` 返回 `101`、携带 `Origin` 返回 `403`、无 Token 返回 `401`）。
+- `--block-private-networks` 实际生效：[`tests/cdp_probe.py`](./tests/cdp_probe.py) 通过真实 CDP 导航（`Target.createTarget` → `Page.navigate` → `Runtime.evaluate`），分别控制未开启该参数的对照 `moli` 与经 Caddy 的 `moli-public`。对照组必须能渲染 RFC1918 测试页并访问 `169.254.169.254`（保证测试不会空跑）；`moli-public` 访问 RFC1918 测试页、自身回环 CDP 端点与云元数据地址必须全部失败。
 
 ### 2. 自动定时与手动多架构构建（`.github/workflows/build-images.yml`）
 
