@@ -13,6 +13,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
 CADDY_CONTAINER="ci-caddy-docker-proxy"
+FIXTURE_CONTAINER="ci-http-fixture"
+FIXTURE_MARKER="agent-sandbox-ci-fixture-ok"
 CADDY_NETWORK="caddy_ext"
 MOLI_PUBLIC_TOKEN="ci-super-secret-token-12345"
 MOLI_PUBLIC_SITE="http://moli.localhost"
@@ -73,7 +75,7 @@ cleanup() {
     if [ "${exit_code}" -ne 0 ]; then
         echo "--- Diagnostic logs before cleanup ---"
         docker compose --profile multica --profile orca ps -a
-        for c in moli-browser orca-remote-server moli-standalone moli-public "${CADDY_CONTAINER}"; do
+        for c in moli-browser "${FIXTURE_CONTAINER}" orca-remote-server moli-standalone moli-public "${CADDY_CONTAINER}"; do
             echo "--- ${c} ---"
             docker logs "${c}" 2>&1 | tail -n 50
         done
@@ -83,6 +85,7 @@ cleanup() {
     docker network rm "${CADDY_NETWORK}" >/dev/null 2>&1
     standalone_compose client-example.compose.yml down -v --remove-orphans >/dev/null 2>&1
     standalone_compose docker-compose.yml down -v --remove-orphans >/dev/null 2>&1
+    docker rm -f "${FIXTURE_CONTAINER}" >/dev/null 2>&1
     docker compose --profile multica --profile orca down -v --remove-orphans >/dev/null 2>&1
     exit "${exit_code}"
 }
@@ -183,19 +186,26 @@ echo "${VERSION_JSON}" | jq -e '.webSocketDebuggerUrl | contains("172.28.0.10:92
 docker compose exec -T agent curl -sf http://172.28.0.10:9222/status | jq . >/dev/null
 echo "[OK] Internal moli CDP endpoints verified from agent"
 
-# Smoke-test moli page rendering under read-only rootfs (retry to tolerate transient network issues)
+# Smoke-test moli page rendering under read-only rootfs against a deterministic local HTTP fixture
+# attached to agent_net (no external dependency; also proves internal moli can reach in-stack dev servers)
+MAIN_NET="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' moli-browser | xargs)"
+docker run -d --name "${FIXTURE_CONTAINER}" --network "${MAIN_NET}" \
+    --read-only --tmpfs /www --cap-drop ALL --security-opt no-new-privileges:true \
+    busybox:1.37 sh -c "echo '<html><head><title>CI Fixture</title></head><body><h1>${FIXTURE_MARKER}</h1></body></html>' > /www/index.html && exec httpd -f -p 8080 -h /www"
+
 FETCH_OK=false
-for attempt in 1 2 3; do
-    if FETCH_OUT="$(docker compose exec -T moli moli fetch --dump markdown --wait done https://example.com 2>&1)" \
-        && printf '%s' "${FETCH_OUT}" | grep -qi "Example Domain"; then
+for attempt in 1 2 3 4 5; do
+    if FETCH_OUT="$(docker compose exec -T moli moli fetch --dump markdown --wait done "http://${FIXTURE_CONTAINER}:8080/" 2>&1)" \
+        && printf '%s' "${FETCH_OUT}" | grep -q "${FIXTURE_MARKER}"; then
         FETCH_OK=true
         break
     fi
     echo "[WARN] moli fetch attempt ${attempt} failed, retrying..."
-    sleep 5
+    sleep 2
 done
-test "${FETCH_OK}" = "true" || { echo "${FETCH_OUT:-}"; fail "moli fetch smoke test failed after 3 attempts"; }
-echo "[OK] moli fetch smoke test passed"
+test "${FETCH_OK}" = "true" || { echo "${FETCH_OUT:-}"; fail "moli fetch smoke test failed after 5 attempts"; }
+echo "[OK] moli fetch rendered local fixture on ${MAIN_NET}"
+docker rm -f "${FIXTURE_CONTAINER}" >/dev/null
 
 # ==============================================================================
 # Phase 4: Multica Edge Functional Tests

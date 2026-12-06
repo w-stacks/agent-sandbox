@@ -342,7 +342,7 @@ echo "wss://moli.example.com${WS_PATH}?token=<your-token>"
 Triggered automatically on every `push` to `main`, `pull_request`, manual `workflow_dispatch`, and as a **pre-publish gate** in `build-images.yml`. It builds all 4 images natively on `linux/amd64` (using the `full` agent preset) and executes [`tests/run-functional-tests.sh`](./tests/run-functional-tests.sh). The script is **CI-only** (it refuses to run unless `CI=true`, because it overwrites `.env`, chowns `./data`, and runs `docker compose down -v`). It verifies:
 - Shell script syntax, Compose config validation (root + `examples/moli-standalone` + `examples/moli-public`), and Dockerfile Buildx checks.
 - `agent` container: non-root `1000:1000`, `zsh`, `mise`, all 5 Coding Agent CLIs (`agy`, `claude`, `codex` symlink, `goose`, `pi` isolated Node 24), and auto-generated `agy` `settings.json`.
-- Internal `moli`: read-only rootfs (`HostConfig.ReadonlyRootfs`), writable `/tmp`, healthcheck, `/json/version` (`172.28.0.10:9222`), `/status`, and `moli fetch` rendering (with retries).
+- Internal `moli`: read-only rootfs (`HostConfig.ReadonlyRootfs`), writable `/tmp`, healthcheck, `/json/version` (`172.28.0.10:9222`), `/status`, and `moli fetch` rendering of a local HTTP fixture on `agent_net` (no external site dependency).
 - `multica-edge`: one-shot `docker compose run --entrypoint multica` CLI invocation, presence of the `auth status` subcommand used by the pre-flight check, and unauthenticated startup printing login guidance with a non-zero exit.
 - `orca-server`: `orca-ide --version` and live startup/pairing output.
 - Standalone `moli`: `examples/moli-standalone/` dedicated `moli_net` + cross-network client access.

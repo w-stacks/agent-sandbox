@@ -342,7 +342,7 @@ echo "wss://moli.example.com${WS_PATH}?token=<your-token>"
 在推送至 `main`、`pull_request`、手动触发 `workflow_dispatch`，以及 `build-images.yml` **发布前门禁**阶段自动运行。工作流在 `linux/amd64` 上原生构建全量（`full`）底座与全部 4 个镜像，并执行 [`tests/run-functional-tests.sh`](./tests/run-functional-tests.sh)。该脚本**仅限 CI 运行**（未设置 `CI=true` 时拒绝执行，因为它会覆盖 `.env`、修改 `./data` 属主并执行 `docker compose down -v`），验证内容包括：
 - Shell 脚本语法校验、主栈及 `examples/moli-standalone` / `examples/moli-public` Compose 配置校验、Dockerfile Buildx 检查。
 - `agent` 容器：非 root `1000:1000`、`zsh`、`mise`、全部 5 个 Coding Agent CLI（`agy`、`claude`、`codex` 软链映射、`goose`、`pi` 私有 Node 24）以及 `agy` `settings.json` 自动初始化。
-- 内部 `moli`：只读根文件系统（`HostConfig.ReadonlyRootfs`）、`/tmp` 可写、健康检查、`/json/version`（`172.28.0.10:9222`）、`/status` 以及 `moli fetch` 页面渲染（带重试）。
+- 内部 `moli`：只读根文件系统（`HostConfig.ReadonlyRootfs`）、`/tmp` 可写、健康检查、`/json/version`（`172.28.0.10:9222`）、`/status` 以及使用 `moli fetch` 渲染 `agent_net` 内的本地 HTTP 测试页面（不依赖外部站点）。
 - `multica-edge`：`docker compose run --entrypoint multica` 一次性命令执行、启动前置检查所依赖的 `auth status` 子命令存在性，以及未登录启动时打印登录指引并以非零退出码退出。
 - `orca-server`：`orca-ide --version` 及服务端启动与配对日志输出。
 - 独立 `moli`：`examples/moli-standalone/` 独立 `moli_net` 网络与跨网络客户端容器访问。
