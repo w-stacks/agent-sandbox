@@ -237,6 +237,15 @@ if printf '%s' "${AGENT_LOGS}" | grep -q "\[agent-sandbox\] WARN"; then
 fi
 echo "[OK] No ownership/rootless warnings on correctly configured rootful stack"
 
+# Control: as non-root UID 1000, Claude Code must NOT apply its root restriction to --dangerously-skip-permissions
+CLAUDE_ROOTFUL_OUT="$(docker compose exec -T agent sh -c 'timeout 60 claude -p ping --dangerously-skip-permissions </dev/null' 2>&1 || true)"
+echo "--- claude -p --dangerously-skip-permissions as UID 1000 (unauthenticated) ---"
+printf '%s\n' "${CLAUDE_ROOTFUL_OUT}" | tail -n 5
+if printf '%s' "${CLAUDE_ROOTFUL_OUT}" | grep -q "cannot be used with root/sudo privileges"; then
+    fail "Claude Code applied its root restriction to UID 1000"
+fi
+echo "[OK] Claude Code root restriction not triggered for UID 1000"
+
 VERSION_JSON="$(docker compose exec -T agent curl -sf http://172.28.0.10:9222/json/version)"
 echo "${VERSION_JSON}" | jq .
 echo "${VERSION_JSON}" | jq -e '.webSocketDebuggerUrl | contains("172.28.0.10:9222")' >/dev/null \
@@ -282,6 +291,26 @@ AUTH_STATUS_RC=$?
 set -e
 echo "--- multica auth status (unauthenticated) rc=${AUTH_STATUS_RC} ---"
 echo "${AUTH_STATUS_OUT}"
+
+# Informational: how does the multica binary invoke Claude Code? (A real task requires an authenticated
+# workspace, so we inspect the binary for permission-related flags and print their surrounding context.)
+MULTICA_SCAN="$(docker compose --profile multica run --rm -T --no-deps --entrypoint sh multica-edge -c '
+    bin="$(readlink -f "$(command -v multica)")"
+    echo "multica binary: ${bin} ($(wc -c < "${bin}") bytes)"
+    for p in "--dangerously-skip-permissions" "bypassPermissions" "--permission-mode" "IS_SANDBOX" "--output-format" "stream-json"; do
+        printf "pattern %-34s occurrences: %s\n" "${p}" "$(grep -a -o -F -- "${p}" "${bin}" | wc -l)"
+    done
+    echo "--- context around permission flags (non-printable bytes shown as .) ---"
+    grep -a -o -E ".{0,100}(dangerously-skip-permissions|bypassPermissions|permission-mode).{0,100}" "${bin}" \
+        | tr -c "[:print:]\n" "." | sort -u | head -n 15
+' 2>&1 || true)"
+echo "--- multica -> claude invocation scan ---"
+echo "${MULTICA_SCAN}"
+if printf '%s' "${MULTICA_SCAN}" | grep -qE 'pattern (--dangerously-skip-permissions|bypassPermissions) +occurrences: [1-9]'; then
+    echo "[INFO] multica references Claude permission-bypass flags; under Rootless UID 0 the daemon's claude runs need IS_SANDBOX=1"
+else
+    echo "[INFO] No Claude permission-bypass flags found in the multica binary"
+fi
 
 set +e
 MULTICA_OUT="$(timeout 120 docker compose --profile multica run --rm -T multica-edge 2>&1)"

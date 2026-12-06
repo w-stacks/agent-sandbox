@@ -215,6 +215,64 @@ if printf '%s' "${ZSH_OUT}" | grep -qiE "permission denied|\[agent-sandbox\] WAR
 fi
 echo "[OK] zsh, oh-my-zsh, mise, and all 5 CLIs work under Rootless UID 0 with cap_drop: ALL"
 
+# Claude Code under Rootless UID 0: auto-updater disabled; root restriction applies by default and
+# is lifted only with the opt-in IS_SANDBOX=1. Checked in agent and multica-edge (the daemon's
+# claude child processes inherit the container environment).
+# Usage: claude_run <service> [extra compose run args...] -- <entrypoint> [args...]
+# Uses an explicit --entrypoint binary (never --entrypoint "", see AGENTS.md #12).
+claude_run() {
+    local svc="$1"
+    shift
+    local extra=()
+    while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
+        extra+=("$1")
+        shift
+    done
+    shift
+    local ep="$1"
+    shift
+    local profile_args=()
+    [ "${svc}" = "multica-edge" ] && profile_args=(--profile multica)
+    rc_compose "${profile_args[@]}" run --rm --no-deps -T "${extra[@]}" --entrypoint "${ep}" "${svc}" "$@"
+}
+
+check_claude_root_mode() {
+    local svc="$1"
+    local out_default autoupd
+    autoupd="$(claude_run "${svc}" -- printenv DISABLE_AUTOUPDATER 2>/dev/null | tr -d '\r' | tail -n 1 || true)"
+    test "${autoupd}" = "1" || fail "${svc}: DISABLE_AUTOUPDATER should be 1 under docker-compose.rootless.yml (got '${autoupd}')"
+
+    out_default="$(claude_run "${svc}" -- sh -c 'timeout 60 claude -p ping --dangerously-skip-permissions </dev/null' 2>&1 || true)"
+    echo "--- ${svc}: claude --dangerously-skip-permissions as UID 0 (default) ---"
+    printf '%s\n' "${out_default}" | tail -n 5
+    printf '%s' "${out_default}" | grep -q "cannot be used with root/sudo privileges" \
+        || fail "${svc}: expected Claude Code root restriction without IS_SANDBOX"
+    echo "[OK] ${svc}: auto-updater disabled and root restriction active by default"
+}
+
+check_claude_sandbox_optin() {
+    local svc="$1"
+    local out
+    out="$(claude_run "${svc}" -e IS_SANDBOX=1 -- sh -c 'timeout 60 claude -p ping --dangerously-skip-permissions </dev/null' 2>&1 || true)"
+    echo "--- ${svc}: claude --dangerously-skip-permissions as UID 0 with IS_SANDBOX=1 ---"
+    printf '%s\n' "${out}" | tail -n 5
+    if printf '%s' "${out}" | grep -q "cannot be used with root/sudo privileges"; then
+        fail "${svc}: IS_SANDBOX=1 did not lift the Claude Code root restriction"
+    fi
+    echo "[OK] ${svc}: IS_SANDBOX=1 lifts the root restriction"
+}
+
+check_claude_root_mode agent
+check_claude_sandbox_optin agent
+check_claude_root_mode multica-edge
+check_claude_sandbox_optin multica-edge
+
+# Through the real entrypoint, the opt-in must be announced
+NOTICE_OUT="$(rc_compose run --rm --no-deps -T -e IS_SANDBOX=1 agent true 2>&1 || true)"
+printf '%s' "${NOTICE_OUT}" | grep -q "IS_SANDBOX=1 is set" \
+    || { echo "${NOTICE_OUT}"; fail "entrypoint did not print the IS_SANDBOX notice under Rootless UID 0"; }
+echo "[OK] entrypoint announces IS_SANDBOX=1 opt-in"
+
 # Verify exact host ownership & direct host operations WITHOUT sudo
 OWNER_WS="$(stat -c '%u:%g' data/workspace/from-container.txt)"
 test "${OWNER_WS}" = "${HOST_UID}:${HOST_GID}" \

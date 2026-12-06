@@ -9,13 +9,16 @@
 # - 严禁在普通 Rootful Docker 下使用本文件；entrypoint.sh 会检查 /proc/self/uid_map，
 #   若发现容器 UID 0 映射到宿主机真实 root (0) 将直接拒绝启动。
 # - moli 浏览器无宿主机目录挂载且以 Distroless nonroot (65532) 运行，无需覆盖。
-# - 已知限制：Claude Code 在 UID 0 下禁止 --dangerously-skip-permissions（交互模式不受影响）。
+# - 已知限制：Claude Code 在 UID 0 下禁止 --dangerously-skip-permissions / bypassPermissions（交互模式不受影响）。
+#   如确需该模式（例如 multica-edge 无人值守调用 claude），可在 .env 中按需设置 IS_SANDBOX=1（默认关闭，风险见 .env.example）。
+# - Claude Code 安装在镜像内 UID 1000 的目录，UID 0 无法自动更新，故关闭自动更新（请通过更新镜像升级）。
 
 x-rootless-user: &rootless-user
   user: "0:0"
   environment:
     HOME: /home/agent
     ZSH_DISABLE_COMPFIX: "true"
+    DISABLE_AUTOUPDATER: "1"
 
 services:
   agent:

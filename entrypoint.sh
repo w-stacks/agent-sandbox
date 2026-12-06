@@ -85,6 +85,11 @@ check_mount_ownership() {
 
 check_mount_ownership
 
+# 4. 提示已显式开启 Claude Code 的 root 限制豁免（仅 Rootless UID 0 下有意义）
+if [ "${IS_SANDBOX:-}" = "1" ] && [ "${CURRENT_UID}" -eq 0 ]; then
+    echo "[agent-sandbox] NOTICE: IS_SANDBOX=1 is set; Claude Code will allow --dangerously-skip-permissions as (namespaced) UID 0." >&2
+fi
+
 if command -v agy >/dev/null 2>&1; then
     AGY_SETTINGS="${HOME}/.gemini/antigravity-cli/settings.json"
     if [ ! -f "${AGY_SETTINGS}" ]; then
