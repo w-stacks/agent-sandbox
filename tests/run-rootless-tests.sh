@@ -18,11 +18,23 @@ HOST_GID="$(id -g)"
 
 log() {
     printf '\n====================================================================\n[ROOTLESS TEST] %s\n====================================================================\n' "$1"
+    summary "- ${1}"
 }
 
 fail() {
     printf '[FAIL] %s\n' "$1" >&2
+    summary "" "**❌ FAIL:** ${1}"
     exit 1
+}
+
+# Write key results to the GitHub Actions job summary (run page). No-op outside GitHub Actions.
+summary() {
+    [ -n "${GITHUB_STEP_SUMMARY:-}" ] || return 0
+    printf '%s\n' "$@" >> "${GITHUB_STEP_SUMMARY}"
+}
+
+summary_block() {
+    summary "" "<details open><summary>${1}</summary>" "" '```text' "${2}" '```' "</details>" ""
 }
 
 rc_compose() {
@@ -245,6 +257,7 @@ check_claude_root_mode() {
     out_default="$(claude_run "${svc}" -- sh -c 'timeout 60 claude -p ping --dangerously-skip-permissions </dev/null' 2>&1 || true)"
     echo "--- ${svc}: claude --dangerously-skip-permissions as UID 0 (default) ---"
     printf '%s\n' "${out_default}" | tail -n 5
+    summary_block "${svc}: claude --dangerously-skip-permissions as UID 0 (default)" "$(printf '%s\n' "${out_default}" | tail -n 10)"
     printf '%s' "${out_default}" | grep -q "cannot be used with root/sudo privileges" \
         || fail "${svc}: expected Claude Code root restriction without IS_SANDBOX"
     echo "[OK] ${svc}: auto-updater disabled and root restriction active by default"
@@ -256,6 +269,7 @@ check_claude_sandbox_optin() {
     out="$(claude_run "${svc}" -e IS_SANDBOX=1 -- sh -c 'timeout 60 claude -p ping --dangerously-skip-permissions </dev/null' 2>&1 || true)"
     echo "--- ${svc}: claude --dangerously-skip-permissions as UID 0 with IS_SANDBOX=1 ---"
     printf '%s\n' "${out}" | tail -n 5
+    summary_block "${svc}: claude --dangerously-skip-permissions as UID 0 with IS_SANDBOX=1" "$(printf '%s\n' "${out}" | tail -n 10)"
     if printf '%s' "${out}" | grep -q "cannot be used with root/sudo privileges"; then
         fail "${svc}: IS_SANDBOX=1 did not lift the Claude Code root restriction"
     fi

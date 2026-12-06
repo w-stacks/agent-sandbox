@@ -30,11 +30,24 @@ PROXY_BASE="http://127.0.0.1:${CADDY_PORT}"
 
 log() {
     printf '\n====================================================================\n[TEST] %s\n====================================================================\n' "$1"
+    summary "- ${1}"
 }
 
 fail() {
     printf '[FAIL] %s\n' "$1" >&2
+    summary "" "**❌ FAIL:** ${1}"
     exit 1
+}
+
+# Write key results to the GitHub Actions job summary (run page), so they are visible without
+# digging through the (truncated) multi-MB build log. No-op outside GitHub Actions.
+summary() {
+    [ -n "${GITHUB_STEP_SUMMARY:-}" ] || return 0
+    printf '%s\n' "$@" >> "${GITHUB_STEP_SUMMARY}"
+}
+
+summary_block() {
+    summary "" "<details open><summary>${1}</summary>" "" '```text' "${2}" '```' "</details>" ""
 }
 
 wait_http() {
@@ -241,6 +254,7 @@ echo "[OK] No ownership/rootless warnings on correctly configured rootful stack"
 CLAUDE_ROOTFUL_OUT="$(docker compose exec -T agent sh -c 'timeout 60 claude -p ping --dangerously-skip-permissions </dev/null' 2>&1 || true)"
 echo "--- claude -p --dangerously-skip-permissions as UID 1000 (unauthenticated) ---"
 printf '%s\n' "${CLAUDE_ROOTFUL_OUT}" | tail -n 5
+summary_block "claude -p --dangerously-skip-permissions as UID 1000 (rootful, unauthenticated)" "$(printf '%s\n' "${CLAUDE_ROOTFUL_OUT}" | tail -n 10)"
 if printf '%s' "${CLAUDE_ROOTFUL_OUT}" | grep -q "cannot be used with root/sudo privileges"; then
     fail "Claude Code applied its root restriction to UID 1000"
 fi
@@ -306,6 +320,8 @@ MULTICA_SCAN="$(docker compose --profile multica run --rm -T --no-deps --entrypo
 ' 2>&1 || true)"
 echo "--- multica -> claude invocation scan ---"
 echo "${MULTICA_SCAN}"
+summary_block "multica -> claude invocation scan" "${MULTICA_SCAN}"
+summary_block "multica auth status (unauthenticated) rc=${AUTH_STATUS_RC}" "${AUTH_STATUS_OUT}"
 if printf '%s' "${MULTICA_SCAN}" | grep -qE 'pattern (--dangerously-skip-permissions|bypassPermissions) +occurrences: [1-9]'; then
     echo "[INFO] multica references Claude permission-bypass flags; under Rootless UID 0 the daemon's claude runs need IS_SANDBOX=1"
 else
