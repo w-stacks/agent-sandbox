@@ -98,6 +98,7 @@ Every item below stems from a resolved production issue. Do not regress these fi
 
 13. **Multica First Start Fails Without Login (`entrypoint-multica.sh`)**
     * **Symptom:** Fresh `./data/state/multica` → `multica-edge` exits non-zero and restart-loops; `docker compose exec` cannot attach.
+    * **Gotcha:** `multica auth status` may exit `0` even when unauthenticated (observed in CI: the daemon then fails with `not authenticated: run 'multica login --profile container' first`). Never rely on its exit code alone—also match the output text (`not authenticated` etc.).
     * **Rule:** `entrypoint-multica.sh` runs a pre-flight `multica --profile container auth status`: authenticated → start daemon; unauthenticated → auto-login via `/run/secrets/multica_pat` if mounted, otherwise print login guidance and `exit 1`; subcommand unsupported (`unknown command`) → warn and start the daemon anyway (never block already-authenticated users). CI must assert that `multica auth --help` lists `status`.
 
 14. **Functional Test Script Is Destructive Outside CI (`tests/run-functional-tests.sh`)**

@@ -22,15 +22,17 @@ EOF
 }
 
 # 检测登录状态：0=已登录，1=未登录，2=当前 CLI 版本不支持 `auth status`（无法判断）
+# 注意：`multica auth status` 在未登录时也可能返回退出码 0，因此必须同时检查输出文本
 check_auth() {
-    local out
-    if out="$(multica "${MULTICA_PROFILE[@]}" auth status 2>&1)"; then
-        return 0
-    fi
+    local out rc=0
+    out="$(multica "${MULTICA_PROFILE[@]}" auth status 2>&1)" || rc=$?
     if printf '%s' "${out}" | grep -qiE 'unknown (command|subcommand)|no such (command|subcommand)|unrecognized (command|subcommand)|invalid choice'; then
         return 2
     fi
-    return 1
+    if [ "${rc}" -ne 0 ] || printf '%s' "${out}" | grep -qiE 'not (authenticated|logged in|signed in)|unauthenticated|no (credentials|token)'; then
+        return 1
+    fi
+    return 0
 }
 
 AUTH_RC=0

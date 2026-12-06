@@ -221,6 +221,14 @@ echo "${AUTH_HELP}"
 printf '%s' "${AUTH_HELP}" | grep -qw "status" \
     || fail "'multica auth status' subcommand not found; entrypoint-multica.sh pre-flight check would be skipped"
 
+# Diagnostic: show raw `auth status` output and exit code on a fresh (unauthenticated) state dir
+set +e
+AUTH_STATUS_OUT="$(docker compose --profile multica run --rm -T --entrypoint multica multica-edge --profile container auth status 2>&1)"
+AUTH_STATUS_RC=$?
+set -e
+echo "--- multica auth status (unauthenticated) rc=${AUTH_STATUS_RC} ---"
+echo "${AUTH_STATUS_OUT}"
+
 # Unauthenticated startup must print login guidance and exit non-zero (bounded by timeout)
 set +e
 MULTICA_OUT="$(timeout 120 docker compose --profile multica run --rm -T multica-edge 2>&1)"
