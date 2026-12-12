@@ -36,11 +36,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fi \
     && rm -rf /var/lib/apt/lists/*
 
-# 2. 仅安装 mise 本体，不预装语言运行时
-RUN curl -fsSL https://mise.run | MISE_INSTALL_PATH=/usr/local/bin/mise sh \
-    && chmod +x /usr/local/bin/mise
+# 2. 拷贝属主归一化脚本（:rootless 镜像中把安装器解包遗留的任意 UID 文件归一为 0:0；非 root 构建时为空操作）
+COPY --chmod=755 scripts/normalize-root-ownership.sh /usr/local/bin/normalize-root-ownership
 
-# 3. 拷贝基础启动脚本
+# 3. 仅安装 mise 本体，不预装语言运行时
+RUN curl -fsSL https://mise.run | MISE_INSTALL_PATH=/usr/local/bin/mise sh \
+    && chmod +x /usr/local/bin/mise \
+    && normalize-root-ownership
+
+# 4. 拷贝基础启动脚本
 COPY --chmod=755 entrypoint.sh /usr/local/bin/entrypoint.sh
 
 # ==============================================================================
@@ -148,24 +152,28 @@ RUN RUNZSH=no CHSH=no KEEP_ZSHRC=no \
 RUN if [ "${INSTALL_ANTIGRAVITY}" = "true" ]; then \
         curl -fsSL https://antigravity.google/cli/install.sh | bash \
         && agy --version; \
-    fi
+    fi \
+    && normalize-root-ownership
 
 RUN if [ "${INSTALL_CLAUDE}" = "true" ]; then \
         curl -fsSL https://claude.ai/install.sh | bash \
         && claude --version; \
-    fi
+    fi \
+    && normalize-root-ownership
 
 RUN if [ "${INSTALL_CODEX}" = "true" ]; then \
         mkdir -p "${APP_HOME}/.local/share/codex" \
         && curl -fsSL https://chatgpt.com/codex/install.sh \
             | CODEX_HOME="${APP_HOME}/.local/share/codex" CODEX_NON_INTERACTIVE=1 sh \
         && codex --version; \
-    fi
+    fi \
+    && normalize-root-ownership
 
 RUN if [ "${INSTALL_GOOSE}" = "true" ]; then \
         curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | CONFIGURE=false bash \
         && goose --version; \
-    fi
+    fi \
+    && normalize-root-ownership
 
 RUN if [ "${INSTALL_PI}" = "true" ]; then \
         set -eux; \
@@ -184,7 +192,8 @@ RUN if [ "${INSTALL_PI}" = "true" ]; then \
         chmod +x "${APP_HOME}/.local/bin/pi"; \
         rm -rf /tmp/mise-pi-cache /tmp/npm-pi-cache; \
         pi --version; \
-    fi
+    fi \
+    && normalize-root-ownership
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["sleep", "infinity"]

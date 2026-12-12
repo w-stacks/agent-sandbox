@@ -134,7 +134,8 @@ trap cleanup EXIT
 log "Phase 1: Static & Syntax Validation"
 
 bash -n entrypoint.sh entrypoint-multica.sh entrypoint-orca.sh \
-    tests/run-functional-tests.sh tests/run-rootless-tests.sh scripts/rootless-fix-data-ownership.sh
+    tests/run-functional-tests.sh tests/run-rootless-tests.sh scripts/rootless-fix-data-ownership.sh \
+    scripts/normalize-root-ownership.sh
 python3 -m py_compile tests/cdp_probe.py
 
 # Generate a complete, deterministic CI .env (full preset) instead of appending duplicate keys
@@ -204,6 +205,16 @@ sudo chown -R 1000:1000 data
 
 docker compose --profile multica --profile orca build
 echo "[OK] All 4 images built successfully"
+
+# Rootful images must keep /home/agent (and /opt/orca-server) owned by agent 1000:1000;
+# scripts/normalize-root-ownership.sh must stay a no-op here (APP_USER=agent).
+for img in agent-workstation:local agent-multica:local agent-orca:local; do
+    BAD_ROOTFUL="$(docker run --rm --network none --entrypoint sh "${img}" -c '
+        find /home/agent /opt/orca-server -xdev \( ! -user 1000 -o ! -group 1000 \) -print 2>/dev/null | head -n 5
+    ' 2>&1 || true)"
+    test -z "${BAD_ROOTFUL}" || fail "${img}: files under /home/agent or /opt not owned by 1000:1000: ${BAD_ROOTFUL}"
+done
+echo "[OK] Rootful images keep /home/agent and /opt/orca-server owned by agent (1000:1000)"
 
 docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | grep -E 'agent-|moli-' || true
 

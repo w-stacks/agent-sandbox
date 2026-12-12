@@ -5,8 +5,10 @@ FROM ${BASE_IMAGE}
 LABEL org.opencontainers.image.title="Multica Edge Runtime"
 
 # 底座镜像末尾已切换至目标运行用户（rootful 为 agent，rootless 为 root），直接安装到 ${APP_HOME}
+# 以 root 运行时安装器会装到 /usr/local/bin 且保留归档内的 UID（实测 1001:1001），同层归一化为 0:0
 RUN mkdir -p "${APP_HOME}/.multica" "${APP_HOME}/multica_workspaces_container" \
     && curl -fsSL https://raw.githubusercontent.com/multica-ai/multica/main/scripts/install.sh | bash \
+    && normalize-root-ownership \
     && multica version
 
 COPY --chmod=755 entrypoint-multica.sh /usr/local/bin/entrypoint-multica.sh

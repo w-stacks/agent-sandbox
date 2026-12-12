@@ -410,6 +410,29 @@ echo "[OK] Distroless moli fetch verified under Rootless Docker"
 # ==============================================================================
 log "Phase 4: Multica Edge & Orca Server (:rootless) under Rootless Docker"
 
+# Every image-installed file under /root, /usr/local and /opt must be owned by 0:0 in :rootless images.
+# Root-run installers that extract tarballs keep archive UIDs (observed: /usr/local/bin/multica 1001:1001),
+# which UID 0 without CAP_CHOWN/CAP_FOWNER could not update; scripts/normalize-root-ownership.sh fixes that.
+assert_root_owned_image() {
+    local svc="$1"
+    local profile_args=() raw offenders
+    case "${svc}" in
+        multica-edge) profile_args=(--profile multica) ;;
+        orca-server) profile_args=(--profile orca) ;;
+    esac
+    raw="$(rc_compose "${profile_args[@]}" run --rm --no-deps -T --entrypoint sh "${svc}" -c '
+        echo "VAL=$(find /root /usr/local /opt -xdev \( ! -user 0 -o ! -group 0 \) -printf "%u:%g %p; " 2>/dev/null | head -c 2000)"
+    ' 2>/dev/null | tr -d '\r' || true)"
+    printf '%s\n' "${raw}" | grep -q '^VAL=' \
+        || { echo "${raw}"; fail "${svc}: could not scan image file ownership"; }
+    offenders="$(printf '%s\n' "${raw}" | extract_val)"
+    test -z "${offenders}" || fail "${svc}: :rootless image contains files not owned by 0:0: ${offenders}"
+    echo "[OK] ${svc}: all files under /root, /usr/local and /opt are owned by 0:0"
+}
+assert_root_owned_image agent
+assert_root_owned_image multica-edge
+assert_root_owned_image orca-server
+
 MULTICA_PATH="$(rc_compose --profile multica run --rm --no-deps -T --entrypoint sh multica-edge -c 'echo "VAL=$(command -v multica)"' 2>/dev/null | extract_val || true)"
 test -n "${MULTICA_PATH}" || fail "multica binary not found in PATH"
 case "${MULTICA_PATH}" in
