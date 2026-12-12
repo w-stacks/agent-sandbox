@@ -1,31 +1,155 @@
-# Rootless Docker 覆盖配置：
-# 在 Rootless Docker 下，容器内 UID 0 直接映射到宿主机当前普通用户，
-# 使 ./data/workspace 与 ./data/state/* 等挂载目录在容器内外保持完全一致的文件属主。
+# Rootless Docker 专用独立编排配置（配套 :rootless 镜像变体）：
+# 在 Rootless Docker 下，容器内 UID 0 直接映射到宿主机当前普通用户；
+# :rootless 镜像在构建期即以 root (0:0) 与标准家目录 /root 安装全部工具，
+# 使镜像内所有文件、~/.local/bin、自装服务以及 ./data/* 宿主机挂载目录保持完全一致的属主与读写权限。
 #
-# 使用方式：
-#   docker compose -f docker-compose.yml -f docker-compose.rootless.yml up -d
+# 使用方式（独立运行，无需与 docker-compose.yml 叠加）：
+#   docker compose -f docker-compose.rootless.yml up -d --build
+#   docker compose -f docker-compose.rootless.yml --profile multica up -d
+#   docker compose -f docker-compose.rootless.yml --profile orca up -d
 #
 # 安全说明：
-# - 严禁在普通 Rootful Docker 下使用本文件；entrypoint.sh 会检查 /proc/self/uid_map，
-#   若发现容器 UID 0 映射到宿主机真实 root (0) 将直接拒绝启动。
-# - moli 浏览器无宿主机目录挂载且以 Distroless nonroot (65532) 运行，无需覆盖。
+# - 严禁在普通 Rootful Docker 下使用本文件或 :rootless 镜像；entrypoint.sh 会检查
+#   /proc/self/uid_map，若发现容器 UID 0 映射到宿主机真实 root (0) 将直接拒绝启动。
+# - moli 浏览器无宿主机目录挂载且以 Distroless nonroot (65532) 运行，通过 extends 复用 docker-compose.yml 中的定义。
+# - 镜像内 /home/agent 为指向 /root 的兼容软链，旧数据中写死的 /home/agent/... 绝对路径仍可解析。
+# - 破坏性变更：不要再与 docker-compose.yml 叠加使用（-f docker-compose.yml -f docker-compose.rootless.yml），
+#   叠加会合并出 rootless 镜像 + /home/agent 与 /root 两套挂载的混合配置。
 # - 已知限制：Claude Code 在 UID 0 下禁止 --dangerously-skip-permissions / bypassPermissions（交互模式不受影响）。
 #   如确需该模式（例如 multica-edge 无人值守调用 claude），可在 .env 中按需设置 IS_SANDBOX=1（默认关闭，风险见 .env.example）。
-# - Claude Code 安装在镜像内 UID 1000 的目录，UID 0 无法自动更新，故关闭自动更新（请通过更新镜像升级）。
 
-x-rootless-user: &rootless-user
-  user: "0:0"
-  environment:
-    HOME: /home/agent
-    ZSH_DISABLE_COMPFIX: "true"
-    DISABLE_AUTOUPDATER: "1"
+x-common-runtime: &common-runtime
+  restart: unless-stopped
+  init: true
+  env_file:
+    - .env
+  depends_on:
+    moli:
+      condition: service_started
+  networks:
+    - agent_net
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  deploy:
+    resources:
+      limits:
+        cpus: "${AGENT_CPUS:-2.0}"
+        memory: "${AGENT_MEMORY:-4G}"
+  # pids_limit: 512
+
+x-common-volumes: &common-volumes
+  - ./data/workspace:/workspace
+  - ./data/mise:/root/.local/share/mise
+  - ./data/mise-cache:/root/.cache/mise
+  - ./config/mise.toml:/root/.config/mise/config.toml:ro
+  - ./data/state/gemini:/root/.gemini
+  - ./data/state/claude:/root/.claude
+  - ./data/state/codex:/root/.codex
+  - ./data/state/goose:/root/.config/goose
+  - ./data/state/pi:/root/.pi
+  - ./data/state/agents:/root/.agents
 
 services:
+  # 1. Rootless 底座镜像与默认交互式工作站（UID 0 / /root）
   agent:
-    <<: *rootless-user
+    <<: *common-runtime
+    build:
+      context: .
+      dockerfile: Dockerfile.agent
+      args:
+        RUNTIME_MODE: rootless
+        INSTALL_BUILD_TOOLS: ${INSTALL_BUILD_TOOLS:-false}
+        INSTALL_ANTIGRAVITY: ${INSTALL_ANTIGRAVITY:-true}
+        INSTALL_CLAUDE: ${INSTALL_CLAUDE:-false}
+        INSTALL_CODEX: ${INSTALL_CODEX:-false}
+        INSTALL_GOOSE: ${INSTALL_GOOSE:-false}
+        INSTALL_PI: ${INSTALL_PI:-false}
+    image: ${AGENT_ROOTLESS_IMAGE:-agent-workstation:rootless-local}
+    container_name: agent-workstation
+    hostname: ${CUSTOM_HOSTNAME:-agent-dev-node01}
+    environment:
+      CDP_URL: ${CDP_URL:-}
+    stdin_open: true
+    tty: true
+    volumes: *common-volumes
+    command: ["sleep", "infinity"]
 
+  # 2. 继承 rootless agent 底座的 Multica 边缘运行时
   multica-edge:
-    <<: *rootless-user
+    <<: *common-runtime
+    profiles: ["multica"]
+    build:
+      context: .
+      dockerfile: Dockerfile.multica
+      additional_contexts:
+        agent_base: "service:agent"
+    image: ${MULTICA_ROOTLESS_IMAGE:-agent-multica:rootless-local}
+    container_name: multica-edge-runtime
+    hostname: ${CUSTOM_HOSTNAME:-agent-dev-node01}-multica
+    environment:
+      CDP_URL: ${CDP_URL:-}
+      MULTICA_SERVER_URL: ${MULTICA_SERVER_URL:-https://api.multica.ai}
+      MULTICA_WORKSPACE_SLUG: ${MULTICA_WORKSPACE_SLUG:-}
+    volumes:
+      - ./data/workspace:/workspace
+      - ./data/mise:/root/.local/share/mise
+      - ./data/mise-cache:/root/.cache/mise
+      - ./config/mise.toml:/root/.config/mise/config.toml:ro
+      - ./data/state/gemini:/root/.gemini
+      - ./data/state/claude:/root/.claude
+      - ./data/state/codex:/root/.codex
+      - ./data/state/goose:/root/.config/goose
+      - ./data/state/pi:/root/.pi
+      - ./data/state/multica:/root/.multica
+      - ./data/state/multica-workspaces:/root/multica_workspaces_container
+      - ./data/state/agents:/root/.agents
 
+  # 3. 继承 rootless agent 底座的 Orca Remote Server
   orca-server:
-    <<: *rootless-user
+    <<: *common-runtime
+    profiles: ["orca"]
+    build:
+      context: .
+      dockerfile: Dockerfile.orca
+      additional_contexts:
+        agent_base: "service:agent"
+    image: ${ORCA_ROOTLESS_IMAGE:-agent-orca:rootless-local}
+    container_name: orca-remote-server
+    hostname: ${CUSTOM_HOSTNAME:-agent-dev-node01}-orca
+    environment:
+      CDP_URL: ${CDP_URL:-}
+      ORCA_PORT: ${ORCA_PORT:-6768}
+      ORCA_PAIRING_ADDRESS: ${ORCA_PAIRING_ADDRESS:-127.0.0.1}
+      ORCA_MOBILE_PAIRING: ${ORCA_MOBILE_PAIRING:-false}
+    ports:
+      - "${ORCA_HOST_BIND:-127.0.0.1}:${ORCA_PORT:-6768}:${ORCA_PORT:-6768}"
+    volumes:
+      - ./data/workspace:/workspace
+      - ./data/mise:/root/.local/share/mise
+      - ./data/mise-cache:/root/.cache/mise
+      - ./config/mise.toml:/root/.config/mise/config.toml:ro
+      - ./data/state/gemini:/root/.gemini
+      - ./data/state/claude:/root/.claude
+      - ./data/state/codex:/root/.codex
+      - ./data/state/goose:/root/.config/goose
+      - ./data/state/pi:/root/.pi
+      - ./data/state/orca:/root/.config/orca
+      - ./data/state/agents:/root/.agents
+
+  # 4. 独立无头 CDP 浏览器服务（lexmount/moli）
+  #    通过 extends 直接复用 docker-compose.yml 中的唯一定义（Distroless 镜像、只读根文件系统、tmpfs、
+  #    固定 IP、cap_drop 等安全配置），避免两份编排文件发生漂移；CI 会比对两侧解析结果是否一致
+  moli:
+    extends:
+      file: docker-compose.yml
+      service: moli
+
+# agent_net 必须在本文件中声明（extends 不会引入顶层 networks），须与 docker-compose.yml 保持一致（CI 比对）
+networks:
+  agent_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24

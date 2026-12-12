@@ -1,33 +1,18 @@
 # syntax=docker/dockerfile:1
-FROM debian:trixie-slim
+ARG RUNTIME_MODE=rootful
+
+FROM debian:trixie-slim AS base-common
 
 LABEL org.opencontainers.image.title="Multi-Agent Base Workstation" \
       org.opencontainers.image.description="Debian 13 Slim + zsh/oh-my-zsh + on-demand mise & Coding Agents"
 
-ARG PUID=1000
-ARG PGID=1000
 ARG INSTALL_BUILD_TOOLS=false
-
-# === Coding Agents 按需安装开关 ===
-ARG INSTALL_ANTIGRAVITY=true
-ARG INSTALL_CLAUDE=false
-ARG INSTALL_CODEX=false
-ARG INSTALL_GOOSE=false
-ARG INSTALL_PI=false
 
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
     SHELL=/usr/bin/zsh \
-    APP_USER=agent \
-    APP_HOME=/home/agent \
-    MISE_DATA_DIR=/home/agent/.local/share/mise \
-    MISE_CONFIG_DIR=/home/agent/.config/mise \
-    MISE_CACHE_DIR=/home/agent/.cache/mise \
-    MISE_AUTO_INSTALL=true \
-    MISE_TRUSTED_CONFIG_PATHS="/workspace:/home/agent/.config/mise" \
-    CLAUDE_CONFIG_DIR=/home/agent/.claude \
-    PATH="/home/agent/.local/share/mise/shims:/home/agent/.local/bin:/usr/local/bin:${PATH}"
+    MISE_AUTO_INSTALL=true
 
 # 1. 基础系统工具（Debian 默认自带 bash；额外安装 zsh 与工具解压/搜索依赖）
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -51,8 +36,35 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fi \
     && rm -rf /var/lib/apt/lists/*
 
-# 2. 创建非 root 用户（默认 Shell 为 zsh）与基础持久化挂载点
-# 顶层主目录与 XDG 目录归属 ${PUID}:0 且权限 0775，兼顾 Rootful (1000:1000) 与 Rootless (user: 0:0 + cap_drop: ALL)
+# 2. 拷贝属主归一化脚本（:rootless 镜像中把安装器解包遗留的任意 UID 文件归一为 0:0；非 root 构建时为空操作）
+COPY --chmod=755 scripts/normalize-root-ownership.sh /usr/local/bin/normalize-root-ownership
+
+# 3. 仅安装 mise 本体，不预装语言运行时
+RUN curl -fsSL https://mise.run | MISE_INSTALL_PATH=/usr/local/bin/mise sh \
+    && chmod +x /usr/local/bin/mise \
+    && normalize-root-ownership
+
+# 4. 拷贝基础启动脚本
+COPY --chmod=755 entrypoint.sh /usr/local/bin/entrypoint.sh
+
+# ==============================================================================
+# 4A. Rootful 基底：纯粹的非 root 用户 agent (1000:1000)，家目录 /home/agent
+# ==============================================================================
+FROM base-common AS base-rootful
+
+ARG PUID=1000
+ARG PGID=1000
+
+ENV APP_USER=agent \
+    APP_HOME=/home/agent \
+    HOME=/home/agent \
+    MISE_DATA_DIR=/home/agent/.local/share/mise \
+    MISE_CONFIG_DIR=/home/agent/.config/mise \
+    MISE_CACHE_DIR=/home/agent/.cache/mise \
+    MISE_TRUSTED_CONFIG_PATHS="/workspace:/home/agent/.config/mise" \
+    CLAUDE_CONFIG_DIR=/home/agent/.claude \
+    PATH="/home/agent/.local/share/mise/shims:/home/agent/.local/bin:/usr/local/bin:${PATH}"
+
 RUN groupadd -g "${PGID}" "${APP_USER}" \
     && useradd -m -u "${PUID}" -g "${PGID}" -s /usr/bin/zsh "${APP_USER}" \
     && mkdir -p /workspace \
@@ -67,32 +79,62 @@ RUN groupadd -g "${PGID}" "${APP_USER}" \
         "${APP_HOME}/.claude" \
         "${APP_HOME}/.codex" \
         "${APP_HOME}/.pi" \
-    && chown -R "${PUID}:${PGID}" /workspace "${APP_HOME}" \
-    && chown "${PUID}:0" \
-        "${APP_HOME}" \
-        "${APP_HOME}/.local" \
-        "${APP_HOME}/.local/share" \
-        "${APP_HOME}/.local/state" \
-        "${APP_HOME}/.cache" \
-        "${APP_HOME}/.config" \
-    && chmod 0775 \
-        "${APP_HOME}" \
-        "${APP_HOME}/.local" \
-        "${APP_HOME}/.local/share" \
-        "${APP_HOME}/.local/state" \
-        "${APP_HOME}/.cache" \
-        "${APP_HOME}/.config"
+    && chown -R "${PUID}:${PGID}" /workspace "${APP_HOME}"
 
-# 3. 仅安装 mise 本体，不预装语言运行时
-RUN curl -fsSL https://mise.run | MISE_INSTALL_PATH=/usr/local/bin/mise sh \
-    && chmod +x /usr/local/bin/mise
-
-# 4. 拷贝全局 mise 策略配置与基础启动脚本
 COPY --chown=${PUID}:${PGID} config/mise.toml "${APP_HOME}/.config/mise/config.toml"
-COPY --chmod=755 entrypoint.sh /usr/local/bin/entrypoint.sh
 
-# 以下步骤全程以非 root 用户执行
 USER ${APP_USER}
+
+# ==============================================================================
+# 4B. Rootless 基底：命名空间内 UID 0 (root:root)，标准家目录 /root
+#     在 Rootless Docker 下容器 UID 0 映射为宿主机普通用户，所有家目录文件天然归属 0:0
+# ==============================================================================
+FROM base-common AS base-rootless
+
+ENV APP_USER=root \
+    APP_HOME=/root \
+    HOME=/root \
+    MISE_DATA_DIR=/root/.local/share/mise \
+    MISE_CONFIG_DIR=/root/.config/mise \
+    MISE_CACHE_DIR=/root/.cache/mise \
+    MISE_TRUSTED_CONFIG_PATHS="/workspace:/root/.config/mise" \
+    CLAUDE_CONFIG_DIR=/root/.claude \
+    PATH="/root/.local/share/mise/shims:/root/.local/bin:/usr/local/bin:${PATH}"
+
+RUN usermod -s /usr/bin/zsh root \
+    && mkdir -p /workspace \
+        "${APP_HOME}/.local/bin" \
+        "${APP_HOME}/.local/share/mise" \
+        "${APP_HOME}/.local/state" \
+        "${APP_HOME}/.cache/mise" \
+        "${APP_HOME}/.config/mise" \
+        "${APP_HOME}/.agents" \
+        "${APP_HOME}/.config/goose" \
+        "${APP_HOME}/.gemini" \
+        "${APP_HOME}/.claude" \
+        "${APP_HOME}/.codex" \
+        "${APP_HOME}/.pi" \
+    # 兼容软链：旧数据（./data/state/*、./data/mise）中写死的 /home/agent/... 绝对路径
+    # 在 rootless 镜像内解析到 /root/...（即实际挂载点），避免从 rootful 迁移后路径失效
+    && mkdir -p /home \
+    && ln -s /root /home/agent
+
+COPY config/mise.toml /root/.config/mise/config.toml
+
+USER root
+
+# ==============================================================================
+# 最终阶段：按 RUNTIME_MODE 继承对应基底，共用 Oh My Zsh 与 Coding Agents 安装层
+# ==============================================================================
+FROM base-${RUNTIME_MODE} AS final
+
+# === Coding Agents 按需安装开关 ===
+ARG INSTALL_ANTIGRAVITY=true
+ARG INSTALL_CLAUDE=false
+ARG INSTALL_CODEX=false
+ARG INSTALL_GOOSE=false
+ARG INSTALL_PI=false
+
 WORKDIR /workspace
 
 # 5. 安装配置 Oh My Zsh（默认主题设为 random，自动激活 mise）
@@ -110,24 +152,28 @@ RUN RUNZSH=no CHSH=no KEEP_ZSHRC=no \
 RUN if [ "${INSTALL_ANTIGRAVITY}" = "true" ]; then \
         curl -fsSL https://antigravity.google/cli/install.sh | bash \
         && agy --version; \
-    fi
+    fi \
+    && normalize-root-ownership
 
 RUN if [ "${INSTALL_CLAUDE}" = "true" ]; then \
         curl -fsSL https://claude.ai/install.sh | bash \
         && claude --version; \
-    fi
+    fi \
+    && normalize-root-ownership
 
 RUN if [ "${INSTALL_CODEX}" = "true" ]; then \
         mkdir -p "${APP_HOME}/.local/share/codex" \
         && curl -fsSL https://chatgpt.com/codex/install.sh \
             | CODEX_HOME="${APP_HOME}/.local/share/codex" CODEX_NON_INTERACTIVE=1 sh \
         && codex --version; \
-    fi
+    fi \
+    && normalize-root-ownership
 
 RUN if [ "${INSTALL_GOOSE}" = "true" ]; then \
         curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | CONFIGURE=false bash \
         && goose --version; \
-    fi
+    fi \
+    && normalize-root-ownership
 
 RUN if [ "${INSTALL_PI}" = "true" ]; then \
         set -eux; \
@@ -146,17 +192,8 @@ RUN if [ "${INSTALL_PI}" = "true" ]; then \
         chmod +x "${APP_HOME}/.local/bin/pi"; \
         rm -rf /tmp/mise-pi-cache /tmp/npm-pi-cache; \
         pi --version; \
-    fi
-
-# 确保镜像内已安装的 CLI 与配置对 Rootless 模式下的 UID 0（无 CAP_DAC_OVERRIDE，对这些文件属于 other）可读可执行。
-# 仅修改缺少 other 读/执行位的条目：递归 chmod 会触发 overlay copy-up，把整个 ~/.local 复制进新层导致镜像膨胀。
-RUN find "${APP_HOME}/.local" "${APP_HOME}/.oh-my-zsh" "${APP_HOME}/.zshrc" "${APP_HOME}/.config" \
-        \( -type d ! -perm -o=rx \) -o \
-        \( -type f ! -perm -o=r \) -o \
-        \( -type f -perm -u=x ! -perm -o=x \) \
-        | tee /tmp/perm-fix.list | xargs -r -d '\n' chmod a+rX \
-    && echo "Permission fixes applied to $(wc -l < /tmp/perm-fix.list) entries" \
-    && rm -f /tmp/perm-fix.list
+    fi \
+    && normalize-root-ownership
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["sleep", "infinity"]

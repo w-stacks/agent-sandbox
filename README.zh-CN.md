@@ -48,8 +48,8 @@ sudo chown -R 1000:1000 data
 - 设置 `CUSTOM_HOSTNAME` 自定义容器主机名。
 - 本地构建时可将 `PUID` / `PGID` 设为宿主机当前用户（`id -u` / `id -g`）；若拉取 GHCR 预构建镜像请保持 `1000:1000`。
 - 按宿主机资源适当调整 `AGENT_CPUS` / `AGENT_MEMORY` / `MOLI_CPUS` / `MOLI_MEMORY`。
-- **本地构建：** 保持 `AGENT_IMAGE`、`MULTICA_IMAGE`、`ORCA_IMAGE`、`MOLI_IMAGE` 为注释状态（默认使用 `*:local`），按需开启 `INSTALL_*` 开关。
-- **使用 GHCR 预构建镜像：** 取消上述 4 个 `*_IMAGE` 变量的注释并填入你的 `ghcr.io/<owner>/<repo>/...` 标签。
+- **本地构建：** 保持所有 `*_IMAGE` 变量为注释状态（Rootful 默认 `*:local`，Rootless 默认 `*:rootless-local`），按需开启 `INSTALL_*` 开关。
+- **使用 GHCR 预构建镜像：** 取消对应模式的 `*_IMAGE` 变量注释（Rootful 使用 `AGENT_IMAGE` / `MULTICA_IMAGE` / `ORCA_IMAGE`，Rootless 使用 `AGENT_ROOTLESS_IMAGE` / `MULTICA_ROOTLESS_IMAGE` / `ORCA_ROOTLESS_IMAGE`，共用 `MOLI_IMAGE`）并填入你的 `ghcr.io/<owner>/<repo>/...` 标签。
 
 ### 2. 启动默认工作站
 
@@ -83,9 +83,14 @@ curl -sf http://172.28.0.10:9222/json/version | jq .  # 验证内部 moli CDP �
 
 ## 在 Rootless Docker 下运行
 
-在 [Rootless Docker](https://docs.docker.com/engine/security/rootless/) 下，容器内 UID `1000` 会映射到宿主机的 subuid（如 `100999`），写入 `./data` 的文件不属于你的宿主机用户，不用 `sudo` 就无法在宿主机上编辑。而容器内 UID `0` 恰好映射为**你自己的宿主机用户**。[`docker-compose.rootless.yml`](./docker-compose.rootless.yml) 利用这一点，将 `agent`、`multica-edge`、`orca-server` 以 `user: "0:0"` 运行（`HOME=/home/agent`，仍保持 `cap_drop: [ALL]` 与 `no-new-privileges`）。Rootful 与 Rootless 使用同一份镜像。
+在 [Rootless Docker](https://docs.docker.com/engine/security/rootless/) 下，容器内 UID `1000` 会映射到宿主机的 subuid（如 `100999`），写入 `./data` 的文件不属于你的宿主机用户，不用 `sudo` 就无法在宿主机上编辑。而容器内 UID `0` 恰好映射为**你自己的宿主机用户**。
+
+为避免容器 UID `0`（配合 `cap_drop: [ALL]`）读写镜像内 UID `1000` 属主的 `/home/agent` 目录时出现权限异常，本仓库提供**独立的 `:rootless` 镜像变体**（`RUNTIME_MODE=rootless`）与**独立完整的 [`docker-compose.rootless.yml`](./docker-compose.rootless.yml)**。`:rootless` 镜像（`agent` / `multica` / `orca`）在构建期即以原生 UID `0:0` 与标准家目录 `/root` 安装全部工具（仍保持 `cap_drop: [ALL]` 与 `no-new-privileges`），因此 `/root`、`/root/.local/bin`、内置 CLI、运行时自装工具以及 `./data/*` 宿主机挂载目录全部天然归属 `0:0`（= 宿主机当前用户）且完全可写。`moli` 无宿主机目录挂载且以 Distroless UID `65532` 运行，与 Rootful 共用同一份镜像。
 
 ### 1. 启动
+
+> [!WARNING]
+> **破坏性变更：** `docker-compose.rootless.yml` 现在是**独立完整**的编排文件，**不要**再与 `docker-compose.yml` 叠加使用（`-f docker-compose.yml -f docker-compose.rootless.yml`），否则会合并出「rootless 镜像 + `/home/agent` 与 `/root` 两套挂载」的混合配置。请始终单独使用 `docker compose -f docker-compose.rootless.yml ...`。注意指定 `-f` 后 `docker-compose.override.yml` **不会**自动加载，需显式传入（`-f docker-compose.rootless.yml -f docker-compose.override.yml`）。
 
 ```bash
 cp .env.example .env
@@ -93,31 +98,39 @@ cp .env.example .env
 mkdir -p data/workspace data/mise data/mise-cache \
   data/state/{gemini,claude,codex,goose,pi,agents,multica,multica-workspaces,orca}
 
-docker compose -f docker-compose.yml -f docker-compose.rootless.yml up -d --build
-docker compose -f docker-compose.yml -f docker-compose.rootless.yml exec agent zsh
+# 本地按需构建（使用 *:rootless-local 标签，无需叠加 docker-compose.yml）
+docker compose -f docker-compose.rootless.yml up -d --build
+docker compose -f docker-compose.rootless.yml exec agent zsh
 
 # 可选子镜像
-docker compose -f docker-compose.yml -f docker-compose.rootless.yml --profile multica up -d
-docker compose -f docker-compose.yml -f docker-compose.rootless.yml --profile orca up -d
+docker compose -f docker-compose.rootless.yml --profile multica up -d --build
+docker compose -f docker-compose.rootless.yml --profile orca up -d --build
 ```
 
-CI 在真实的 Rootless Docker 守护进程下验证了：容器内创建的文件属于宿主机用户（反之亦然），宿主机无需 `sudo` 即可编辑、`git status`/提交和删除这些文件；`zsh`/`oh-my-zsh`、`mise`、全部 5 个 Coding Agent CLI、Distroless `moli`（无需覆盖配置）、`orca-server`，以及 `multica-edge`（验证到登录检查为止，CI 未运行已登录的守护进程）在命名空间内 UID `0` 下均可正常工作。
-
-### 2. 迁移已有数据（之前未使用覆盖配置运行过时）
-
-之前由容器 UID `1000` 写入的数据属于宿主机 subuid，覆盖配置下的 UID `0` 没有 `CAP_DAC_OVERRIDE`，**无法写入**。入口脚本会检测到这种情况并提示使用迁移脚本。停止栈后执行一次即可：
+如需拉取 GHCR 预构建的 `:rootless` 镜像，请在 `.env` 中取消 `AGENT_ROOTLESS_IMAGE`、`MULTICA_ROOTLESS_IMAGE`、`ORCA_ROOTLESS_IMAGE` 与 `MOLI_IMAGE` 的注释，然后执行：
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.rootless.yml down
+docker compose -f docker-compose.rootless.yml pull
+docker compose -f docker-compose.rootless.yml up -d --no-build
+```
+
+CI 在真实的 Rootless Docker 守护进程下验证了：`/root` 与 `/root/.local/bin` 在 `cap_drop: [ALL]` 下天然归属 `0:0` 且完全可写（支持运行时向 `/root/.local`、`/root/.config` 安装工具与写配置）；容器内创建的文件属于宿主机用户（反之亦然），宿主机无需 `sudo` 即可编辑、`git status`/提交和删除这些文件；`zsh`/`oh-my-zsh`（无需 `ZSH_DISABLE_COMPFIX`）、`mise`、全部 5 个 Coding Agent CLI、Distroless `moli`、`orca-server`（`ORCA_USER_DATA_PATH=/root/.config/orca`），以及 `multica-edge`（验证到登录检查为止，CI 未运行已登录的守护进程）在命名空间内 UID `0` 下均可正常工作。
+
+### 2. 迁移已有数据（之前使用过普通 UID 1000 镜像时）
+
+之前由容器 UID `1000` 写入的数据属于宿主机 subuid，`:rootless` 镜像的 UID `0` 没有 `CAP_DAC_OVERRIDE`，**无法写入**。入口脚本会检测到这种情况并提示使用迁移脚本。停止栈后执行一次即可：
+
+```bash
+docker compose -f docker-compose.rootless.yml down
 ./scripts/rootless-fix-data-ownership.sh        # 可选参数：数据目录路径（默认 ./data）
 ```
 
-该脚本会在 Rootless 守护进程上启动一个一次性 `busybox` 容器执行 `chown -hR 0:0 /data`，使所有文件归属你的宿主机用户。它在**普通 Rootful Docker 下会拒绝执行**（那里 `chown 0:0` 会把文件交给真正的 root）。属于 Rootless 映射范围之外 UID 的文件（例如宿主机 UID 不是 `1000` 时执行过 `sudo chown -R 1000:1000 data`）无法这样修复，脚本会列出它们并提示执行 `sudo chown -R $(id -u):$(id -g) data`。
+该脚本会在 Rootless 守护进程上启动一个一次性 `busybox` 容器执行 `chown -hR 0:0 /data`，使所有文件归属你的宿主机用户。它在**普通 Rootful Docker 下会拒绝执行**（那里 `chown 0:0` 会把文件交给真正的 root）。属于 Rootless 映射范围之外 UID 的文件（例如宿主机 UID 不是 `1000` 时执行过 `sudo chown -R 1000:1000 data`）无法这样修复，脚本会列出它们并提示执行 `sudo chown -R $(id -u):$(id -g) data`。若 `./data/state/codex/packages` 中仍保留旧版指向 `/home/agent/.local/share/codex/packages` 的软链，`entrypoint.sh` 会在启动时自动将其更新为 `/root/.local/share/codex/packages`。`./data` 中其他写死的 `/home/agent/...` 绝对路径（例如 multica 工作区路径、CLI 配置）依然可用：`:rootless` 镜像内置兼容软链 `/home/agent -> /root`，会解析到同一挂载目录。
 
 ### 3. 内置安全检查
 
-- **防止在 Rootful 下误用：** 若在普通 Rootful 守护进程上使用 `docker-compose.rootless.yml`，`entrypoint.sh` 会通过 `/proc/self/uid_map` 发现容器 UID `0` 映射到宿主机 root，拒绝启动 `agent`、`multica-edge` 与 `orca-server`。覆盖入口的一次性命令（`--entrypoint multica`、`--entrypoint orca-ide`）会绕过这一检查，因此切勿在 Rootful 守护进程上将它们与 Rootless 覆盖配置一起使用。
-- **缺少覆盖配置提示：** 在 Rootless Docker 下未使用覆盖配置时，容器会打印 `[agent-sandbox] WARN: Running as UID 1000 inside a user namespace ...` 及正确的启动命令。
+- **防止在 Rootful 下误用：** 若在普通 Rootful 守护进程上运行 `:rootless` 镜像或 `docker-compose.rootless.yml`，`entrypoint.sh` 会通过 `/proc/self/uid_map` 发现容器 UID `0` 映射到宿主机 root，拒绝启动 `agent`、`multica-edge` 与 `orca-server`。覆盖入口的一次性命令（`--entrypoint multica`、`--entrypoint orca-ide`）会绕过这一检查，因此切勿在 Rootful 守护进程上搭配 `:rootless` 镜像使用。
+- **误用普通镜像提示：** 在 Rootless Docker 下运行普通 UID `1000` 镜像时，容器会打印 `[agent-sandbox] WARN: Running as UID 1000 inside a user namespace ...` 并提示改用 `docker compose -f docker-compose.rootless.yml up -d`。
 - **属主提示：** 启动时，若挂载的状态目录不可写或包含不属于当前 UID 的文件，会打印警告及对应修复方法（Rootless：迁移脚本；Rootful：`sudo chown`）。
 
 ### 4. 资源限制（`AGENT_CPUS` / `AGENT_MEMORY` 等）
@@ -140,8 +153,8 @@ dockerd-rootless-setuptool.sh install            # CI 额外加了 --force，因
 
 - 以 UID `0` 运行时，Claude Code 会拒绝 `--dangerously-skip-permissions` / `bypassPermissions`（`cannot be used with root/sudo privileges`），尽管这里的 UID `0` 实际是你的普通宿主机用户。逐条确认权限的交互式使用不受影响。
 - 在 `.env` 中设置 `IS_SANDBOX=1`（[`.env.example`](./.env.example) 中默认注释）可解除该限制；CI 在 `agent` 与 `multica-edge` 中都验证了这两种行为。这不是 Claude Code 官方文档中的开关，未来版本可能失效。开启后，Agent 将在不逐条确认的情况下读写 `/workspace` 与 `./data/state/*`；入口脚本会打印 `[agent-sandbox] NOTICE` 提醒。
-- **Rootless Docker 下的 `multica-edge` 需要 `IS_SANDBOX=1`** 才能执行 Claude Code 任务：`multica` 可执行文件中包含 `bypassPermissions` / `--dangerously-skip-permissions` 参数，以及它自己的提示 `Claude Code refuses bypassPermissions under root/sudo privileges ... or set IS_SANDBOX=1`。（该结论来自对可执行文件的扫描，CI 未运行真实任务。如需确认实际参数，可在任务执行时运行 `docker compose exec multica-edge ps -eo args | grep claude`。）
-- 覆盖配置设置了 `DISABLE_AUTOUPDATER=1`：Claude Code 安装在镜像中属于 UID `1000` 的目录，UID `0` 无法写入，请通过拉取或重建镜像来升级。
+- **Rootless Docker 下的 `multica-edge` 需要 `IS_SANDBOX=1`** 才能执行 Claude Code 任务：`multica` 可执行文件中包含 `bypassPermissions` / `--dangerously-skip-permissions` 参数，以及它自己的提示 `Claude Code refuses bypassPermissions under root/sudo privileges ... or set IS_SANDBOX=1`。（该结论来自对可执行文件的扫描，CI 未运行真实任务。如需确认实际参数，可在任务执行时运行 `docker compose -f docker-compose.rootless.yml exec multica-edge ps -eo args | grep claude`。）
+- 在 `:rootless` 镜像中 `/root/.local` 原生归属 `0:0` 且可写，不再强制设置 `DISABLE_AUTOUPDATER=1`（与 Rootful 镜像保持一致）。
 
 > **安全取舍：** Rootless 模式下容器的 UID `0` *就是*你的宿主机用户。一旦容器逃逸，攻击者得到的是你的用户权限；而以 UID `1000` 运行的 Rootless 容器逃逸后只会得到一个不拥有任何文件的 subuid。`cap_drop: [ALL]` 与 `no-new-privileges` 依然保留。
 
@@ -166,7 +179,7 @@ mise use -g uv@latest
 
 所有工具链与缓存持久化在 `./data/mise` 与 `./data/mise-cache`。
 
-通过 `npx skills add -g` 安装的全局技能保存在 `./data/state/agents`（`/home/agent/.agents`）。如需让 Antigravity CLI（`agy`）自动识别，在容器内执行一次软链即可：
+通过 `npx skills add -g` 安装的全局技能保存在 `./data/state/agents`（`~/.agents`，Rootful 镜像为 `/home/agent/.agents`，`:rootless` 镜像为 `/root/.agents`）。如需让 Antigravity CLI（`agy`）自动识别，在容器内执行一次软链即可：
 
 ```bash
 mkdir -p ~/.gemini/config && ln -sfn ~/.agents/skills ~/.gemini/config/skills
@@ -223,11 +236,11 @@ pi                         # Pi Coding Agent（进入会话后执行 /login）
        volumes:
          - ./secrets/multica_pat:/run/secrets/multica_pat:ro
    ```
-   确保 `./secrets/multica_pat` 权限为 `600` 且对 `PUID:PGID` 可读（Rootless Docker 使用覆盖配置时，保持其属于你的宿主机用户即可），在 `.env` 中填好 `MULTICA_WORKSPACE_SLUG`，然后执行 `docker compose --profile multica up -d multica-edge` 即可。
+   确保 `./secrets/multica_pat` 权限为 `600` 且对 `PUID:PGID` 可读（Rootless Docker 使用 `docker-compose.rootless.yml` 时，保持其属于你的宿主机用户即可），在 `.env` 中填好 `MULTICA_WORKSPACE_SLUG`，然后执行 `docker compose --profile multica up -d multica-edge` 即可（Rootless Docker：`docker compose -f docker-compose.rootless.yml -f docker-compose.override.yml --profile multica up -d multica-edge`）。
 
 > **注意：** `./data/state/multica` 保存着 `daemon.id` 与访问令牌，除非打算注册全新的运行时节点，否则请勿清空该目录。
 
-> **Rootless Docker：** Multica 会以 `bypassPermissions` 模式运行 Claude Code，而 Claude Code 在 UID `0` 下会拒绝该模式。使用 `docker-compose.rootless.yml` 运行 `multica-edge` 时，请在 `.env` 中设置 `IS_SANDBOX=1`（参见 [Claude Code 在命名空间内 UID 0 下的行为](#5-claude-code-在命名空间内-uid-0-下的行为)）。
+> **Rootless Docker：** 本节所有 `docker compose` 命令都要加上 `-f docker-compose.rootless.yml`（例如 `docker compose -f docker-compose.rootless.yml --profile multica run --rm --entrypoint multica multica-edge --profile container login --token`）。在 Rootless 守护进程上漏加会启动 UID `1000` 镜像，并以 subuid 属主把凭据写入 `./data/state/multica`。在 `:rootless` 镜像下，`entrypoint-multica.sh` 打印的登录指引已自动包含 `-f docker-compose.rootless.yml`。此外 Multica 会以 `bypassPermissions` 模式运行 Claude Code，而 Claude Code 在 UID `0` 下会拒绝该模式，请在 `.env` 中设置 `IS_SANDBOX=1`（参见 [Claude Code 在命名空间内 UID 0 下的行为](#5-claude-code-在命名空间内-uid-0-下的行为)）。
 
 ### 4. 运行 Orca 远程服务端（子镜像）
 
@@ -242,6 +255,10 @@ pi                         # Pi Coding Agent（进入会话后执行 /login）
    ```bash
    docker compose --profile orca up -d --build
    docker compose logs -f orca-server
+
+   # Rootless Docker
+   docker compose -f docker-compose.rootless.yml --profile orca up -d --build
+   docker compose -f docker-compose.rootless.yml logs -f orca-server
    ```
 3. 将配对链接粘贴至 Orca Desktop（`Settings -> Remote Orca Servers -> Add server`）。
 
@@ -405,39 +422,45 @@ echo "wss://moli.example.com${WS_PATH}?token=<your-token>"
 在推送至 `main`、`pull_request`、手动触发 `workflow_dispatch`，以及 `build-images.yml` **发布前门禁**阶段自动运行。工作流在 `linux/amd64` 上运行两个任务（都会以 `full` 预设构建全部 4 个镜像），关键结果同时写入各任务的 **Summary** 概览页。两个脚本都**仅限 CI 运行**（未设置 `CI=true` 时拒绝执行，因为它们会覆盖 `.env`、修改 `./data` 属主并执行 `docker compose down -v`）。
 
 **Rootful 任务** —— [`tests/run-functional-tests.sh`](./tests/run-functional-tests.sh) 验证：
-- Shell/Python 语法、Compose 配置校验（主栈、主栈 + `docker-compose.rootless.yml`、`examples/moli-standalone`、`examples/moli-public`）、Dockerfile Buildx 检查。
-- 为 Rootless 兼容而加的权限修复镜像层足够小（< 50 MB，没有把 `~/.local` 整体复制一遍）。
+- Shell/Python 语法、Compose 配置校验（`docker-compose.yml`、独立 `docker-compose.rootless.yml`、`examples/moli-standalone`、`examples/moli-public`）、防漂移检查（断言两套栈解析出的 `moli` 服务、`agent_net` 以及 agent 类服务的 `init`/`restart`/`cap_drop`/`security_opt`/`deploy`/`networks`/`depends_on` 完全一致）、Dockerfile Buildx 检查（覆盖 `RUNTIME_MODE=rootful` 与 `RUNTIME_MODE=rootless`）。
 - `agent` 容器：非 root `1000:1000`、`zsh`、`mise`、全部 5 个 Coding Agent CLI（`agy`、`claude`、`codex` 软链映射、`goose`、`pi` 私有 Node 24）、`agy` `settings.json` 自动初始化、不出现 `[agent-sandbox] WARN` 警告，以及 UID `1000` 不会触发 Claude Code 的 root 限制。
 - 内部 Distroless `moli`：UID `65532`/`nonroot`、不存在 `/bin/sh`、只读根文件系统且 `/tmp` 为 tmpfs、`/json/version`（`172.28.0.10:9222`）、`/status`，以及使用 `moli fetch` 渲染 `agent_net` 内的本地 HTTP 测试页面（不依赖外部站点）。
-- `multica-edge`：`docker compose run --entrypoint multica` 一次性命令执行、`auth status` 子命令存在性、未登录启动时打印登录指引并以非零退出码退出，以及对 `multica` 可执行文件中 Claude 权限参数的参考性扫描。
+- `multica-edge`：`docker compose run --entrypoint multica` 一次性命令执行、`auth status` 子命令存在性、未登录启动时打印登录指引（不包含 `docker-compose.rootless.yml`）并以非零退出码退出，以及对 `multica` 可执行文件中 Claude 权限参数的参考性扫描。
 - `orca-server`：`orca-ide --version` 及服务端启动与配对日志输出。
 - 独立 `moli`：`examples/moli-standalone/` 独立 `moli_net` 网络与跨网络客户端容器访问（同样执行上述 Distroless 检查）。
 - 公网 `moli-public`：使用真实 `lucaslorentz/caddy-docker-proxy` 容器拉起 `examples/moli-public/`，校验只读根文件系统与仅挂载 `caddy_ext` 网络；实测无 Token / 错误 Bearer 或 Query Token 返回 `401`、合法 Token 携带 `Origin` 头返回 `403`、Bearer 与 Query Token 返回 `200`，以及经 Caddy 的 WebSocket 升级（`?token=` 返回 `101`、携带 `Origin` 返回 `403`、无 Token 返回 `401`）。
 - `--block-private-networks` 实际生效：[`tests/cdp_probe.py`](./tests/cdp_probe.py) 通过真实 CDP 导航（`Target.createTarget` → `Page.navigate` → `Runtime.evaluate`），分别控制未开启该参数的对照 `moli` 与经 Caddy 的 `moli-public`。对照组必须能渲染 RFC1918 测试页并访问 `169.254.169.254`（保证测试不会空跑）；`moli-public` 访问 RFC1918 测试页、自身回环 CDP 端点与云元数据地址必须全部失败。
-- 防误用守卫：在 Rootful 守护进程上使用 `docker-compose.rootless.yml` 时，`agent`、`multica-edge`、`orca-server` 都拒绝启动；`scripts/rootless-fix-data-ownership.sh` 拒绝执行且不改动 `./data`。
+- 防误用守卫：在 Rootful 守护进程上运行构建出的 `:rootless` 镜像，或以 `--user 0:0` 运行 `agent`、`multica-edge`、`orca-server` 时都拒绝启动；`scripts/rootless-fix-data-ownership.sh` 拒绝执行且不改动 `./data`。
 
-**Rootless 任务** —— 工作流先停止 Rootful 守护进程，把 cgroup v2 控制器委派给 runner 用户并开启 linger，用 `dockerd-rootless-setuptool.sh` 将 Rootless Docker 安装为 systemd 用户服务，然后执行 [`tests/run-rootless-tests.sh`](./tests/run-rootless-tests.sh)，验证：
+**Rootless 任务** —— 工作流先停止 Rootful 守护进程，把 cgroup v2 控制器委派给 runner 用户并开启 linger，用 `dockerd-rootless-setuptool.sh` 将 Rootless Docker 安装为 systemd 用户服务，然后针对独立 `docker-compose.rootless.yml`（`:rootless` 镜像）执行 [`tests/run-rootless-tests.sh`](./tests/run-rootless-tests.sh)，验证：
 - 当前守护进程报告 `name=rootless`。
-- 旧数据迁移：复现属于 subuid 的旧数据，检查缺少覆盖配置和属主不一致两类警告，确认迁移前 UID `0` 无法写入旧文件，执行 `scripts/rootless-fix-data-ownership.sh` 后宿主机与容器都能在不使用 `sudo` 的情况下写入。
-- 双向属主一致（容器 ↔ 宿主机编辑、`git`、删除）、`zsh` 启动无权限错误且无 compfix 警告、全部 5 个 Coding Agent CLI，以及 Distroless `moli` fetch。
+- 旧数据与软链迁移：复现属于 subuid 的旧数据及旧版 `/home/agent/.local/share/codex/packages` 软链，检查误用普通镜像和属主不一致两类警告，确认迁移前 UID `0` 无法写入旧文件，执行 `scripts/rootless-fix-data-ownership.sh` 后宿主机与容器都能在不使用 `sudo` 的情况下写入，且 `/root/.codex/packages` 自动更新指向 `/root/.local/share/codex/packages`，旧版 `/home/agent/multica_workspaces_container/...` 绝对路径软链仍可通过 `/home/agent -> /root` 兼容软链解析。
+- `/root` 原生可写与双向属主一致：`HOME=/root`、`/etc/passwd` 匹配 `:/root:/usr/bin/zsh`、`/home/agent` 为指向 `/root` 的软链、`/root` 与 `/root/.local/bin` 在 `cap_drop: [ALL]` 下归属 `0:0` 且可直接创建/执行自定义工具与写入 `/root/.local/share`、`/root/.config`，容器 ↔ 宿主机编辑/`git`/删除、`zsh` 启动无需 `ZSH_DISABLE_COMPFIX` 且无权限/compfix 警告、全部 5 个 Coding Agent CLI，以及 Distroless `moli` fetch。
 - `AGENT_MEMORY=4G` / `AGENT_CPUS=2.0` 实际生效（容器内 `memory.max` / `cpu.max`）。
-- `agent` 与 `multica-edge` 中的 Claude Code：`DISABLE_AUTOUPDATER=1`、默认触发 root 限制、设置 `IS_SANDBOX=1` 后解除，以及入口脚本的 `NOTICE` 提示。
-- `multica-edge` 通过 `uid_map` 守卫并打印登录指引；`orca-server` 正常启动且其状态文件属于宿主机用户。
+- `agent` 与 `multica-edge` 中的 Claude Code：不再强制 `DISABLE_AUTOUPDATER`、默认触发 root 限制、设置 `IS_SANDBOX=1` 后解除，以及入口脚本的 `NOTICE` 提示。
+- `multica-edge`（`:rootless`，归属 `0:0` 且不在 `/home/agent` 下）通过 `uid_map` 守卫并打印包含 `-f docker-compose.rootless.yml` 的登录指引；`orca-server`（`ORCA_USER_DATA_PATH=/root/.config/orca`）正常启动且其状态文件属于宿主机用户。
 
 ### 2. 自动定时与手动多架构构建（`.github/workflows/build-images.yml`）
 
 在向 GHCR 推送多架构（`linux/amd64`、`linux/arm64`）镜像前，工作流会先执行 Stage 0 `functional-tests` 门禁（包括 Rootful 与 Rootless 两个任务，任一测试失败即阻断发布；手动触发时可通过 `skip_tests` 紧急跳过）。
 
-**定时刷新：** 每两天 `02:00 UTC` 执行一次 `no-cache` 构建，同时发布滚动标签与日期构建号标签（`YYYYMMDD-<run>`）：
-- `ghcr.io/<owner>/<repo>/agent:core`（Antigravity + Claude + Codex）
-- `ghcr.io/<owner>/<repo>/agent:full` 与 `ghcr.io/<owner>/<repo>/agent:latest`（全部 5 个 Coding Agents）
-- `ghcr.io/<owner>/<repo>/multica:latest`（继承 `agent:full`）
-- `ghcr.io/<owner>/<repo>/orca:latest`（继承 `agent:full`）
-- `ghcr.io/<owner>/<repo>/moli:latest`（最新 Rust 无头浏览器）
+**定时刷新：** 每两天 `02:00 UTC` 执行一次 `no-cache` 构建，同时发布 Rootful 与 `:rootless` 两套变体的滚动标签与日期构建号标签（`YYYYMMDD-<run>`）：
+- Rootful：
+  - `ghcr.io/<owner>/<repo>/agent:core`（Antigravity + Claude + Codex）
+  - `ghcr.io/<owner>/<repo>/agent:full` 与 `ghcr.io/<owner>/<repo>/agent:latest`（全部 5 个 Coding Agents）
+  - `ghcr.io/<owner>/<repo>/multica:latest`（继承 `agent:full`）
+  - `ghcr.io/<owner>/<repo>/orca:latest`（继承 `agent:full`）
+- Rootless（`RUNTIME_MODE=rootless`，UID `0` / `/root`）：
+  - `ghcr.io/<owner>/<repo>/agent:core-rootless`（Antigravity + Claude + Codex）
+  - `ghcr.io/<owner>/<repo>/agent:full-rootless` 与 `ghcr.io/<owner>/<repo>/agent:rootless`（全部 5 个 Coding Agents）
+  - `ghcr.io/<owner>/<repo>/multica:rootless`（继承 `agent:full-rootless`）
+  - `ghcr.io/<owner>/<repo>/orca:rootless`（继承 `agent:full-rootless`）
+- 共用：
+  - `ghcr.io/<owner>/<repo>/moli:latest`（最新 Rust 无头浏览器）
 
 **手动按需构建：** 进入 **Actions -> Build & Publish Agent Images -> Run workflow**：
-- **`mode: presets`**：刷新预设矩阵，可按需开关 `build_moli`、`build_multica`、`build_orca`。
-- **`mode: custom`**：自由勾选 Coding Agents 并指定 `custom_tag`，启用的 `multica` / `orca` 子镜像会自动继承 `agent:<custom_tag>` 并发布对应 `<custom_tag>` 与 `<custom_tag>-YYYYMMDD-<run>` 标签。
+- **`mode: presets`**：刷新预设矩阵，可按需开关 `build_rootless`（默认 `true`）、`build_moli`、`build_multica`、`build_orca`。
+- **`mode: custom`**：选择 `runtime_mode`（`rootful` 或 `rootless`）、自由勾选 Coding Agents 并指定 `custom_tag`，启用的 `multica` / `orca` 子镜像会自动继承 `agent:<custom_tag>` 并发布对应 `<custom_tag>` 与 `<custom_tag>-YYYYMMDD-<run>` 标签。
 
 > **首次推送可见性提示：** 新推送的 GHCR 包默认为 **Private**。CI 内部 Stage 2 拉取已通过 OCI `source` 标签自动授权；如需本地免登录 `docker compose pull`，请在 **Packages -> Package settings** 中将可见性改为 **Public**。
 

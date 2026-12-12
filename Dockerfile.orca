@@ -6,7 +6,7 @@ LABEL org.opencontainers.image.title="Orca Remote Server"
 
 ARG TARGETARCH
 
-ENV ORCA_USER_DATA_PATH=/home/agent/.config/orca \
+ENV ORCA_USER_DATA_PATH="${APP_HOME}/.config/orca" \
     PATH="/opt/orca-server/bin:${PATH}"
 
 USER root
@@ -47,6 +47,7 @@ RUN set -eux; \
     chown -R "${APP_USER}:${APP_USER}" /opt/orca-server "${ORCA_USER_DATA_PATH}"; \
     chmod -R a+rX /opt/orca-server; \
     rm -rf /tmp/orca-dl; \
+    normalize-root-ownership; \
     /opt/orca-server/bin/orca-ide --version
 
 COPY --chmod=755 entrypoint-orca.sh /usr/local/bin/entrypoint-orca.sh

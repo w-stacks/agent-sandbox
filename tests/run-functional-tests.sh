@@ -122,6 +122,7 @@ cleanup() {
     standalone_compose client-example.compose.yml down -v --remove-orphans >/dev/null 2>&1
     standalone_compose docker-compose.yml down -v --remove-orphans >/dev/null 2>&1
     docker rm -f "${FIXTURE_CONTAINER}" >/dev/null 2>&1
+    docker image rm -f agent-workstation:rootless-guard-test >/dev/null 2>&1
     docker compose --profile multica --profile orca down -v --remove-orphans >/dev/null 2>&1
     exit "${exit_code}"
 }
@@ -133,7 +134,8 @@ trap cleanup EXIT
 log "Phase 1: Static & Syntax Validation"
 
 bash -n entrypoint.sh entrypoint-multica.sh entrypoint-orca.sh \
-    tests/run-functional-tests.sh tests/run-rootless-tests.sh scripts/rootless-fix-data-ownership.sh
+    tests/run-functional-tests.sh tests/run-rootless-tests.sh scripts/rootless-fix-data-ownership.sh \
+    scripts/normalize-root-ownership.sh
 python3 -m py_compile tests/cdp_probe.py
 
 # Generate a complete, deterministic CI .env (full preset) instead of appending duplicate keys
@@ -161,12 +163,32 @@ CDP_URL=http://172.28.0.10:9222
 EOF
 
 docker compose --profile multica --profile orca config --quiet
-docker compose -f docker-compose.yml -f docker-compose.rootless.yml --profile multica --profile orca config --quiet
+docker compose -f docker-compose.rootless.yml --profile multica --profile orca config --quiet
+
+# Drift guard: the rootless stack must resolve to the exact same moli service, agent_net network and
+# shared agent runtime security settings as the rootful stack (moli is reused via `extends`).
+compose_security_view() {
+    docker compose "$@" --profile multica --profile orca config --format json | jq -S '{
+        moli: .services.moli,
+        networks: .networks,
+        runtime: (.services | with_entries(select(.key != "moli"))
+            | map_values({init, restart, cap_drop, security_opt, deploy, networks, depends_on}))
+    }'
+}
+ROOTFUL_VIEW="$(compose_security_view)"
+ROOTLESS_VIEW="$(compose_security_view -f docker-compose.rootless.yml)"
+if [ "${ROOTFUL_VIEW}" != "${ROOTLESS_VIEW}" ]; then
+    diff <(printf '%s\n' "${ROOTFUL_VIEW}") <(printf '%s\n' "${ROOTLESS_VIEW}") || true
+    fail "docker-compose.rootless.yml drifted from docker-compose.yml (moli / agent_net / runtime security settings)"
+fi
+echo "[OK] Rootful and rootless stacks share identical moli, agent_net and runtime security settings"
+
 standalone_compose docker-compose.yml config --quiet
 standalone_compose client-example.compose.yml config --quiet
 public_compose config --quiet
 
 docker buildx build --check -f Dockerfile.agent .
+docker buildx build --check --build-arg RUNTIME_MODE=rootless -f Dockerfile.agent .
 docker buildx build --check -f Dockerfile.moli .
 echo "[OK] Static & Compose syntax checks passed"
 
@@ -184,25 +206,16 @@ sudo chown -R 1000:1000 data
 docker compose --profile multica --profile orca build
 echo "[OK] All 4 images built successfully"
 
-# The rootless permission-fix layer must only touch entries lacking other r/x bits (no ~/.local copy-up bloat)
-assert_small_layer() {
-    local image="$1"
-    local marker="$2"
-    local line size
-    line="$(docker history --no-trunc --format '{{.Size}}|{{.CreatedBy}}' "${image}" | grep -F "${marker}" | head -n 1 || true)"
-    test -n "${line}" || fail "Could not find layer containing '${marker}' in ${image}"
-    size="${line%%|*}"
-    echo "${image} permission-fix layer size: ${size}"
-    if printf '%s' "${size}" | grep -qE '^[0-9.]+GB$'; then
-        fail "${image} permission-fix layer is ${size}; recursive copy-up bloat detected"
-    fi
-    if printf '%s' "${size}" | grep -qE '^[0-9.]+MB$'; then
-        awk -v s="${size%MB}" 'BEGIN { exit !(s < 50) }' \
-            || fail "${image} permission-fix layer is ${size} (>= 50MB); recursive copy-up bloat detected"
-    fi
-}
-assert_small_layer agent-workstation:local "Permission fixes applied"
-assert_small_layer agent-multica:local "Multica permission fixes applied"
+# Rootful images must keep /home/agent (and /opt/orca-server) owned by agent 1000:1000;
+# scripts/normalize-root-ownership.sh must stay a no-op here (APP_USER=agent).
+for img in agent-workstation:local agent-multica:local agent-orca:local; do
+    BAD_ROOTFUL="$(docker run --rm --network none --entrypoint sh "${img}" -c '
+        find /home/agent /opt/orca-server -xdev \( ! -user 1000 -o ! -group 1000 \) -print 2>/dev/null | head -n 5
+    ' 2>&1 || true)"
+    test -z "${BAD_ROOTFUL}" || fail "${img}: files under /home/agent or /opt not owned by 1000:1000: ${BAD_ROOTFUL}"
+done
+echo "[OK] Rootful images keep /home/agent and /opt/orca-server owned by agent (1000:1000)"
+
 docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | grep -E 'agent-|moli-' || true
 
 # ==============================================================================
@@ -340,8 +353,11 @@ echo "${MULTICA_OUT}"
 [ "${MULTICA_RC}" -ne 0 ] || fail "Unauthenticated multica-edge should exit non-zero"
 printf '%s' "${MULTICA_OUT}" | grep -q "Multica CLI is not authenticated" \
     || fail "Unauthenticated multica-edge did not print expected login guidance"
-printf '%s' "${MULTICA_OUT}" | grep -q -- "--entrypoint multica multica-edge" \
+printf '%s' "${MULTICA_OUT}" | grep -q -- "docker compose --profile multica run --rm --entrypoint multica multica-edge" \
     || fail "Login guidance missing documented one-shot login command"
+if printf '%s' "${MULTICA_OUT}" | grep -q "docker-compose.rootless.yml"; then
+    fail "Rootful (UID 1000) login guidance must not point to docker-compose.rootless.yml"
+fi
 echo "[OK] Multica unauthenticated startup guidance & one-shot CLI verified"
 
 # ==============================================================================
@@ -559,30 +575,38 @@ else
 fi
 
 # ==============================================================================
-# Phase 9: Rootful UID 0 Safety Guard (misuse of docker-compose.rootless.yml)
+# Phase 9: Rootful UID 0 Safety Guard (misuse of :rootless image or --user 0:0)
 # ==============================================================================
 log "Phase 9: Rootful UID 0 Safety Guard"
 
-assert_rootful_guard() {
-    local svc="$1"
+# Build a lightweight :rootless image (reuses base-common cache) and verify its baked-in USER root refuses rootful startup
+docker build \
+    --build-arg RUNTIME_MODE=rootless \
+    --build-arg INSTALL_ANTIGRAVITY=false \
+    -t agent-workstation:rootless-guard-test \
+    -f Dockerfile.agent .
+
+assert_guard_refused() {
+    local desc="$1"
     shift
     local out rc=0
     set +e
-    out="$(timeout 30 docker compose -f docker-compose.yml -f docker-compose.rootless.yml "$@" 2>&1)"
+    out="$(timeout 30 "$@" 2>&1)"
     rc=$?
     set -e
-    echo "--- rootful guard (${svc}) rc=${rc} ---"
+    echo "--- rootful guard (${desc}) rc=${rc} ---"
     echo "${out}"
-    [ "${rc}" -ne 124 ] || fail "${svc} hung instead of refusing rootful UID 0 startup"
-    [ "${rc}" -ne 0 ] || fail "${svc} must refuse to start with docker-compose.rootless.yml on rootful Docker"
+    [ "${rc}" -ne 124 ] || fail "${desc} hung instead of refusing rootful UID 0 startup"
+    [ "${rc}" -ne 0 ] || fail "${desc} must refuse to start as UID 0 on rootful Docker"
     printf '%s' "${out}" | grep -q "Refusing to start as UID 0 in a rootful Docker daemon" \
-        || fail "${svc} did not print expected rootful UID 0 refusal message"
-    echo "[OK] ${svc} refused rootful UID 0 startup"
+        || fail "${desc} did not print expected rootful UID 0 refusal message"
+    echo "[OK] ${desc} refused rootful UID 0 startup"
 }
 
-assert_rootful_guard agent run --rm -T agent true
-assert_rootful_guard multica-edge --profile multica run --rm -T multica-edge
-assert_rootful_guard orca-server --profile orca run --rm -T orca-server
+assert_guard_refused "agent:rootless image" docker run --rm agent-workstation:rootless-guard-test true
+assert_guard_refused "agent (--user 0:0)" docker compose run --rm -T --no-deps --user 0:0 agent true
+assert_guard_refused "multica-edge (--user 0:0)" docker compose --profile multica run --rm -T --no-deps --user 0:0 multica-edge
+assert_guard_refused "orca-server (--user 0:0)" docker compose --profile orca run --rm -T --no-deps --user 0:0 orca-server
 
 # Migration script must refuse on rootful Docker (chown 0:0 would hand files to real host root)
 OWNER_BEFORE="$(stat -c '%u:%g' data/workspace)"

@@ -23,21 +23,21 @@ in_user_namespace() {
     [ -n "${ROOT_OUTSIDE_UID}" ] && [ "${ROOT_OUTSIDE_UID}" != "0" ]
 }
 
-# 1. 防止在普通 Rootful Docker 下误用 docker-compose.rootless.yml（容器 UID 0 映射到宿主机真实 root 0）
+# 1. 防止在普通 Rootful Docker 下误用 :rootless 镜像或 docker-compose.rootless.yml（容器 UID 0 映射到宿主机真实 root 0）
 if [ "${CURRENT_UID}" -eq 0 ] && ! in_user_namespace; then
     cat >&2 <<'EOF'
 [agent-sandbox] ERROR: Refusing to start as UID 0 in a rootful Docker daemon (container UID 0 maps to host root 0).
-Remove docker-compose.rootless.yml when running on rootful Docker; use it only under Rootless Docker where container UID 0 maps to your unprivileged host user.
+Use the standard non-root images with docker-compose.yml on rootful Docker; use :rootless images and docker-compose.rootless.yml only under Rootless Docker where container UID 0 maps to your unprivileged host user.
 EOF
     exit 1
 fi
 
-# 2. Rootless Docker 下未启用覆盖配置：非 0 UID 在宿主机上会落到 subuid，挂载目录属主将与宿主机不一致
+# 2. Rootless Docker 下使用了普通非 root 镜像：非 0 UID 在宿主机上会落到 subuid，挂载目录属主将与宿主机不一致
 if [ "${CURRENT_UID}" -ne 0 ] && in_user_namespace; then
     cat >&2 <<EOF
 [agent-sandbox] WARN: Running as UID ${CURRENT_UID} inside a user namespace (Rootless Docker or userns-remap).
 Files written to bind mounts will be owned by a subordinate UID on the host, not by your host user.
-On Rootless Docker, start the stack with: docker compose -f docker-compose.yml -f docker-compose.rootless.yml up -d
+On Rootless Docker, use the dedicated :rootless image variant with: docker compose -f docker-compose.rootless.yml up -d
 EOF
 fi
 
@@ -76,7 +76,7 @@ check_mount_ownership() {
         if [ "${CURRENT_UID}" -eq 0 ] && in_user_namespace; then
             echo "Rootless Docker fix: stop the stack, then run on the host: ./scripts/rootless-fix-data-ownership.sh"
         elif in_user_namespace; then
-            echo "Rootless Docker fix: use docker-compose.rootless.yml, stop the stack, then run on the host: ./scripts/rootless-fix-data-ownership.sh"
+            echo "Rootless Docker fix: switch to docker-compose.rootless.yml (:rootless images), stop the stack, then run on the host: ./scripts/rootless-fix-data-ownership.sh"
         else
             echo "Rootful Docker fix: run on the host: sudo chown -R ${CURRENT_UID}:${CURRENT_GID} data"
         fi
@@ -101,9 +101,12 @@ if command -v agy >/dev/null 2>&1; then
 fi
 
 # 将镜像内的 Codex 程序包目录安全映射到持久化状态目录
-if [ -d "${HOME}/.local/share/codex/packages" ] && [ ! -e "${HOME}/.codex/packages" ]; then
-    ln -s "${HOME}/.local/share/codex/packages" "${HOME}/.codex/packages" 2>/dev/null \
-        || echo "[agent-sandbox] WARN: could not link ${HOME}/.codex/packages (permission denied)" >&2
+# 若目标缺失或为旧软链（例如从 /home/agent 迁移到 /root），安全更新指向；不覆盖真实目录
+if [ -d "${HOME}/.local/share/codex/packages" ]; then
+    if [ ! -e "${HOME}/.codex/packages" ] || [ -L "${HOME}/.codex/packages" ]; then
+        ln -sfn "${HOME}/.local/share/codex/packages" "${HOME}/.codex/packages" 2>/dev/null \
+            || echo "[agent-sandbox] WARN: could not link ${HOME}/.codex/packages (permission denied)" >&2
+    fi
 fi
 
 exec "$@"
