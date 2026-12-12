@@ -1,0 +1,48 @@
+services:
+  # 严格隔离的 DMZ 公网 Paseo Relay 实例：
+  # - 仅接入外部反代网络 caddy_ext，严禁接入 agent_net、moli_net 或 paseo_relay_net
+  # - 单节点默认关闭 Erlang 分布式（RELEASE_DISTRIBUTION=none，不监听 epmd 4369，镜像内无 COOKIE）
+  # - 通过 caddy-docker-proxy 自动签发 HTTPS/WSS 反代规则：
+  #   * 0_handle 优先拦截 /metrics（防止泄露连接数与 BEAM 节点状态），遵守 AGENTS.md #11 有序 handle 规则
+  #   * 1_handle 反代 /ws、/health、/ready 等路径，并剥离客户端可能伪造的内部路由头 x-paseo-rerouted / x-reroute-target
+  #   * 不拦截 Origin（浏览器 Web 客户端通过中继连接时需携带 Origin，且载荷由 Paseo 协议端到端加密、无 Cookie 鉴权）
+  # - 注意：Paseo Relay 本身不校验客户端身份，任何知道域名的用户均可使用，请按需调优连接与内存上限
+  paseo-relay-public:
+    image: ${PASEO_RELAY_IMAGE:-paseo-relay:local}
+    container_name: ${PASEO_RELAY_PUBLIC_CONTAINER_NAME:-paseo-relay-public}
+    restart: unless-stopped
+    init: true
+    environment:
+      PASEO_RELAY_HOST: "0.0.0.0"
+      PASEO_RELAY_PORT: "4000"
+      PASEO_RELAY_ACCEPTORS: "${PASEO_RELAY_ACCEPTORS:-10}"
+      PASEO_RELAY_CONNECTIONS_PER_ACCEPTOR: "${PASEO_RELAY_CONNECTIONS_PER_ACCEPTOR:-100}"
+      PASEO_RELAY_INGRESS_BUDGET_BYTES: "${PASEO_RELAY_INGRESS_BUDGET_BYTES:-134217728}"
+    networks:
+      - caddy_ext
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    deploy:
+      resources:
+        limits:
+          cpus: "${PASEO_RELAY_CPUS:-0.5}"
+          memory: "${PASEO_RELAY_MEMORY:-512M}"
+          pids: 256
+    labels:
+      caddy: "${PASEO_RELAY_PUBLIC_SITE:-relay.example.com}"
+      caddy.@metrics.path: "/metrics /metrics/*"
+      caddy.0_handle: "@metrics"
+      caddy.0_handle.respond: '"Forbidden" 403'
+      caddy.1_handle.reverse_proxy: "{{upstreams 4000}}"
+      caddy.1_handle.reverse_proxy.0_header_up: "-x-paseo-rerouted"
+      caddy.1_handle.reverse_proxy.1_header_up: "-x-reroute-target"
+
+networks:
+  caddy_ext:
+    name: ${CADDY_EXT_NETWORK:-caddy_ext}
+    external: true

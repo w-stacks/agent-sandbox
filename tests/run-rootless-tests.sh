@@ -16,6 +16,7 @@ FIXTURE_MARKER="agent-sandbox-rootless-fixture-ok"
 ROOTFUL_WARN_IMAGE="agent-workstation:rootful-warn-test"
 HOST_UID="$(id -u)"
 HOST_GID="$(id -g)"
+ALL_PROFILES=(--profile multica --profile orca --profile paseo --profile paseo-relay)
 
 log() {
     printf '\n====================================================================\n[ROOTLESS TEST] %s\n====================================================================\n' "$1"
@@ -57,15 +58,15 @@ cleanup() {
     set +e
     if [ "${exit_code}" -ne 0 ]; then
         echo "--- Diagnostic logs before cleanup ---"
-        rc_compose --profile multica --profile orca ps -a
-        for c in agent-workstation moli-browser orca-remote-server "${FIXTURE_CONTAINER}"; do
+        rc_compose "${ALL_PROFILES[@]}" ps -a
+        for c in agent-workstation moli-browser orca-remote-server paseo-server paseo-relay "${FIXTURE_CONTAINER}"; do
             echo "--- ${c} ---"
             docker logs "${c}" 2>&1 | tail -n 50
         done
     fi
     docker rm -f "${FIXTURE_CONTAINER}" >/dev/null 2>&1
     docker image rm -f "${ROOTFUL_WARN_IMAGE}" >/dev/null 2>&1
-    rc_compose --profile multica --profile orca down -v --remove-orphans >/dev/null 2>&1
+    rc_compose "${ALL_PROFILES[@]}" down -v --remove-orphans >/dev/null 2>&1
     exit "${exit_code}"
 }
 trap cleanup EXIT
@@ -98,6 +99,22 @@ ORCA_HOST_BIND=127.0.0.1
 ORCA_PORT=6768
 ORCA_PAIRING_ADDRESS=127.0.0.1
 ORCA_MOBILE_PAIRING=false
+PASEO_HOST_BIND=127.0.0.1
+PASEO_PORT=6767
+PASEO_WEB_UI_ENABLED=true
+PASEO_HOSTNAMES=
+PASEO_RELAY_ENABLED=false
+PASEO_RELAY_ENDPOINT=
+PASEO_RELAY_USE_TLS=
+PASEO_RELAY_PUBLIC_ENDPOINT=
+PASEO_RELAY_PUBLIC_USE_TLS=
+PASEO_RELAY_HOST_BIND=127.0.0.1
+PASEO_RELAY_PORT=4000
+PASEO_RELAY_ACCEPTORS=10
+PASEO_RELAY_CONNECTIONS_PER_ACCEPTOR=100
+PASEO_RELAY_INGRESS_BUDGET_BYTES=134217728
+PASEO_RELAY_CPUS=0.5
+PASEO_RELAY_MEMORY=512M
 AGENT_CPUS=2.0
 AGENT_MEMORY=4G
 MOLI_CPUS=1.0
@@ -105,21 +122,22 @@ MOLI_MEMORY=1G
 CDP_URL=http://172.28.0.10:9222
 EOF
 
-rc_compose --profile multica --profile orca config --quiet
+rc_compose config --quiet
+rc_compose "${ALL_PROFILES[@]}" config --quiet
 
 # ==============================================================================
-# Phase 2: Create Host Data Dirs WITHOUT sudo chown & Build All 4 Rootless Images
+# Phase 2: Create Host Data Dirs WITHOUT sudo chown & Build All 6 Rootless Images
 # ==============================================================================
-log "Phase 2: Create Data Dirs (no sudo) & Build All 4 Rootless Stack Images"
+log "Phase 2: Create Data Dirs (no sudo) & Build All 6 Rootless Stack Images"
 
 mkdir -p data/workspace data/mise data/mise-cache \
     data/state/gemini data/state/claude data/state/codex data/state/goose \
     data/state/pi data/state/agents data/state/ssh data/state/multica \
-    data/state/multica-workspaces data/state/orca
+    data/state/multica-workspaces data/state/orca data/state/paseo
 chmod 775 data/state/ssh
 
-rc_compose --profile multica --profile orca build
-echo "[OK] All 4 images built under Rootless Docker (:rootless-local + moli)"
+rc_compose "${ALL_PROFILES[@]}" build
+echo "[OK] All 6 images built under Rootless Docker (:rootless-local + moli + paseo-relay)"
 
 # ==============================================================================
 # Phase 2b: Legacy Data Migration, Rootful-Image Warning & Codex Symlink Migration
@@ -142,6 +160,7 @@ mkdir -p data/state/multica-workspaces/legacy-ws
 echo legacy-ws-ok > data/state/multica-workspaces/legacy-ws/marker.txt
 ln -s /home/agent/multica_workspaces_container/legacy-ws data/state/multica/legacy-ws-link
 echo "legacy-ssh-ok" > data/state/ssh/legacy_known_hosts
+echo "legacy-paseo-ok" > data/state/paseo/legacy-marker.txt
 docker run --rm --network none -v "${ROOT_DIR}/data:/data" busybox:1.37 chown -hR 1000:1000 /data
 LEGACY_OWNER="$(stat -c '%u' data/workspace)"
 [ "${LEGACY_OWNER}" != "${HOST_UID}" ] || fail "Legacy simulation failed: data/workspace still owned by host user"
@@ -199,7 +218,11 @@ LEGACY_PATH_OUT="$(rc_compose --profile multica run --rm --no-deps -T --entrypoi
     -c 'echo "VAL=$(cat /root/.multica/legacy-ws-link/marker.txt 2>&1)"' 2>/dev/null | extract_val || true)"
 test "${LEGACY_PATH_OUT}" = "legacy-ws-ok" \
     || fail "Legacy /home/agent absolute path did not resolve via the /home/agent -> /root compat symlink (got '${LEGACY_PATH_OUT}')"
-rm -rf data/state/multica/legacy-ws-link data/state/multica-workspaces/legacy-ws data/state/ssh/legacy_known_hosts
+LEGACY_PASEO_OUT="$(rc_compose --profile paseo run --rm --no-deps -T --entrypoint sh paseo-server \
+    -c 'echo "VAL=$(cat /home/agent/.paseo/legacy-marker.txt 2>&1)"' 2>/dev/null | extract_val || true)"
+test "${LEGACY_PASEO_OUT}" = "legacy-paseo-ok" \
+    || fail "Legacy /home/agent/.paseo path did not resolve via compat symlink in :rootless paseo-server (got '${LEGACY_PASEO_OUT}')"
+rm -rf data/state/multica/legacy-ws-link data/state/multica-workspaces/legacy-ws data/state/ssh/legacy_known_hosts data/state/paseo/legacy-marker.txt
 echo "${POST_MIGRATE_OUT}"
 if printf '%s' "${POST_MIGRATE_OUT}" | grep -q "\[agent-sandbox\] WARN"; then
     fail "Warnings still printed after migration"
@@ -317,7 +340,10 @@ claude_run() {
     local ep="$1"
     shift
     local profile_args=()
-    [ "${svc}" = "multica-edge" ] && profile_args=(--profile multica)
+    case "${svc}" in
+        multica-edge) profile_args=(--profile multica) ;;
+        paseo-server) profile_args=(--profile paseo) ;;
+    esac
     rc_compose "${profile_args[@]}" run --rm --no-deps -T "${extra[@]}" --entrypoint "${ep}" "${svc}" "$@"
 }
 
@@ -357,6 +383,8 @@ check_claude_root_mode agent
 check_claude_sandbox_optin agent
 check_claude_root_mode multica-edge
 check_claude_sandbox_optin multica-edge
+check_claude_root_mode paseo-server
+check_claude_sandbox_optin paseo-server
 
 # Through the real entrypoint, the opt-in must be announced
 NOTICE_OUT="$(rc_compose run --rm --no-deps -T -e IS_SANDBOX=1 agent true 2>&1 || true)"
@@ -501,6 +529,7 @@ assert_root_owned_image() {
     case "${svc}" in
         multica-edge) profile_args=(--profile multica) ;;
         orca-server) profile_args=(--profile orca) ;;
+        paseo-server) profile_args=(--profile paseo) ;;
     esac
     raw="$(rc_compose "${profile_args[@]}" run --rm --no-deps -T --entrypoint sh "${svc}" -c '
         echo "VAL=$(find /root /usr/local /opt -xdev \( ! -user 0 -o ! -group 0 \) -printf "%u:%g %p; " 2>/dev/null | head -c 2000)"
@@ -514,6 +543,7 @@ assert_root_owned_image() {
 assert_root_owned_image agent
 assert_root_owned_image multica-edge
 assert_root_owned_image orca-server
+assert_root_owned_image paseo-server
 
 MULTICA_PATH="$(rc_compose --profile multica run --rm --no-deps -T --entrypoint sh multica-edge -c 'echo "VAL=$(command -v multica)"' 2>/dev/null | extract_val || true)"
 test -n "${MULTICA_PATH}" || fail "multica binary not found in PATH"
@@ -552,7 +582,6 @@ test "${ORCA_DATA_PATH}" = "/root/.config/orca" \
 rc_compose --profile orca run --rm -T --entrypoint orca-ide orca-server --version
 rc_compose --profile orca run --rm --no-deps -T --entrypoint sh orca-server -c 'test -f /root/.ssh/rootless_test_key.pub'
 echo "[OK] orca-server (:rootless) shares persisted ./data/state/ssh"
-rm -f data/state/ssh/rootless_test_key data/state/ssh/rootless_test_key.pub data/state/ssh/config data/state/ssh/known_hosts
 rc_compose --profile orca up -d orca-server
 ORCA_READY=false
 for _ in $(seq 1 30); do
@@ -569,5 +598,101 @@ test "${ORCA_READY}" = "true" || fail "orca-server did not log startup/pairing o
 BAD_OWNERS="$(find data/state/orca -mindepth 1 \( ! -uid "${HOST_UID}" -o ! -gid "${HOST_GID}" \) 2>/dev/null || true)"
 test -z "${BAD_OWNERS}" || fail "Found orca state files not owned by host user ${HOST_UID}:${HOST_GID}: ${BAD_OWNERS}"
 echo "[OK] orca-server (:rootless) verified under Rootless Docker with matching host ownership"
+
+# ==============================================================================
+# Phase 5: Paseo Server (:rootless), Paseo Relay & Live Handshake under Rootless Docker
+# ==============================================================================
+log "Phase 5: Paseo Server (:rootless), Paseo Relay & Live Handshake under Rootless Docker"
+
+PASEO_HOME_VAL="$(rc_compose --profile paseo run --rm --no-deps -T --entrypoint sh paseo-server -c 'echo "VAL=${PASEO_HOME:-}"' 2>/dev/null | extract_val || true)"
+test "${PASEO_HOME_VAL}" = "/root/.paseo" \
+    || fail "Expected PASEO_HOME=/root/.paseo in :rootless image, got '${PASEO_HOME_VAL}'"
+PASEO_CLI_VAL="$(rc_compose --profile paseo run --rm --no-deps -T --entrypoint sh paseo-server -c 'echo "VAL=${PASEO_CLI:-}"' 2>/dev/null | extract_val || true)"
+test "${PASEO_CLI_VAL}" = "/root/.local/bin/paseo" \
+    || fail "Expected PASEO_CLI=/root/.local/bin/paseo in :rootless image, got '${PASEO_CLI_VAL}'"
+rc_compose --profile paseo run --rm -T --no-deps --entrypoint paseo paseo-server --version
+rc_compose --profile paseo run --rm --no-deps -T --entrypoint sh paseo-server -c 'test -x "${PASEO_CLI}" && test -f /root/.ssh/rootless_test_key.pub'
+echo "[OK] paseo-server (:rootless) shares persisted ./data/state/ssh and uses PASEO_HOME=/root/.paseo & PASEO_CLI=/root/.local/bin/paseo"
+rm -f data/state/ssh/rootless_test_key data/state/ssh/rootless_test_key.pub data/state/ssh/config data/state/ssh/known_hosts
+
+rc_compose --profile paseo up -d paseo-server
+
+PASEO_READY=false
+for _ in $(seq 1 45); do
+    if curl -sf http://127.0.0.1:6767/api/health >/dev/null 2>&1; then
+        PASEO_READY=true
+        break
+    fi
+    sleep 1
+done
+test "${PASEO_READY}" = "true" || fail "paseo-server did not become healthy under Rootless Docker"
+
+GEN_PW_FILE="data/state/paseo/.generated-password"
+test -f "${GEN_PW_FILE}" || fail "paseo-server did not create ${GEN_PW_FILE} under Rootless Docker"
+test "$(stat -c '%a' "${GEN_PW_FILE}")" = "600" \
+    || fail "${GEN_PW_FILE} mode expected 600 under Rootless Docker"
+test "$(stat -c '%u:%g' "${GEN_PW_FILE}")" = "${HOST_UID}:${HOST_GID}" \
+    || fail "${GEN_PW_FILE} owner does not match host user ${HOST_UID}:${HOST_GID}"
+
+GEN_PW="$(tr -d '\r\n' < "${GEN_PW_FILE}")"
+test -n "${GEN_PW}" || fail "${GEN_PW_FILE} is empty"
+curl -sf -H "Authorization: Bearer ${GEN_PW}" http://127.0.0.1:6767/api/status \
+    | jq -e '.passwordConfigured == true' >/dev/null \
+    || fail "paseo-server /api/status auth failed with host-read generated password under Rootless Docker"
+
+BAD_PASEO_OWNERS="$(find data/state/paseo -mindepth 1 \( ! -uid "${HOST_UID}" -o ! -gid "${HOST_GID}" \) 2>/dev/null || true)"
+test -z "${BAD_PASEO_OWNERS}" \
+    || fail "Found paseo state files not owned by host user ${HOST_UID}:${HOST_GID}: ${BAD_PASEO_OWNERS}"
+echo "[OK] paseo-server (:rootless) verified under Rootless Docker with matching host ownership"
+
+# Verify paseo-relay runs cleanly under Rootless Docker (reused via extends, no UID 0 override needed)
+rc_compose --profile paseo-relay up -d paseo-relay
+RELAY_READY=false
+for _ in $(seq 1 45); do
+    if [ "$(curl -sf http://127.0.0.1:4000/health 2>/dev/null || true)" = '{"status":"ok"}' ]; then
+        RELAY_READY=true
+        break
+    fi
+    sleep 1
+done
+test "${RELAY_READY}" = "true" || fail "paseo-relay did not become healthy under Rootless Docker"
+test "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' paseo-relay)" = "true" \
+    || fail "paseo-relay must have read-only rootfs under Rootless Docker"
+test "$(docker inspect -f '{{.Config.User}}' paseo-relay)" = "10001:10001" \
+    || fail "paseo-relay expected user 10001:10001 under Rootless Docker"
+echo "[OK] paseo-relay verified under Rootless Docker (read-only rootfs, uid=10001, reused via extends)"
+
+# Live handshake under Rootless Docker: verify dual-bridge (agent_net + paseo_relay_net) connectivity
+PASEO_RELAY_ENABLED=true \
+PASEO_RELAY_ENDPOINT=paseo-relay:4000 \
+PASEO_RELAY_USE_TLS=false \
+    rc_compose --profile paseo up -d --force-recreate paseo-server
+
+PASEO_RELAY_READY=false
+for _ in $(seq 1 45); do
+    if curl -sf http://127.0.0.1:6767/api/health >/dev/null 2>&1; then
+        PASEO_RELAY_READY=true
+        break
+    fi
+    sleep 1
+done
+test "${PASEO_RELAY_READY}" = "true" || fail "paseo-server (with local relay) did not become healthy under Rootless Docker"
+
+RC_RELAY_CONNECTED=false
+RC_RELAY_WS_METRIC=""
+for _ in $(seq 1 30); do
+    RC_RELAY_WS_METRIC="$(curl -sf http://127.0.0.1:4000/metrics | grep -E '^paseo_relay_active_(websockets|sessions) ' || true)"
+    RC_WS_COUNT="$(printf '%s\n' "${RC_RELAY_WS_METRIC}" | awk '/^paseo_relay_active_websockets /{print $2}')"
+    if [ -n "${RC_WS_COUNT}" ] && awk -v n="${RC_WS_COUNT}" 'BEGIN { exit !(n >= 1) }'; then
+        RC_RELAY_CONNECTED=true
+        break
+    fi
+    sleep 1
+done
+echo "${RC_RELAY_WS_METRIC}"
+summary_block "rootless paseo-server -> local paseo-relay live handshake metrics" "${RC_RELAY_WS_METRIC}"
+test "${RC_RELAY_CONNECTED}" = "true" \
+    || fail "paseo-server did not establish an active WebSocket on local paseo-relay under Rootless Docker within 30s"
+echo "[OK] Rootless paseo-server <-> paseo-relay live WebSocket handshake verified (active_websockets >= 1)"
 
 log "ALL ROOTLESS DOCKER FUNCTIONAL TESTS PASSED!"

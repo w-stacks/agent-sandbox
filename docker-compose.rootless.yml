@@ -7,16 +7,19 @@
 #   docker compose -f docker-compose.rootless.yml up -d --build
 #   docker compose -f docker-compose.rootless.yml --profile multica up -d
 #   docker compose -f docker-compose.rootless.yml --profile orca up -d
+#   docker compose -f docker-compose.rootless.yml --profile paseo up -d
+#   docker compose -f docker-compose.rootless.yml --profile paseo-relay up -d
 #
 # 安全说明：
 # - 严禁在普通 Rootful Docker 下使用本文件或 :rootless 镜像；entrypoint.sh 会检查
 #   /proc/self/uid_map，若发现容器 UID 0 映射到宿主机真实 root (0) 将直接拒绝启动。
-# - moli 浏览器无宿主机目录挂载且以 Distroless nonroot (65532) 运行，通过 extends 复用 docker-compose.yml 中的定义。
+# - moli 浏览器（Distroless nonroot 65532）与 paseo-relay（UID 10001）均无宿主机目录挂载且只读运行，
+#   直接通过 extends 复用 docker-compose.yml 中的唯一定义。
 # - 镜像内 /home/agent 为指向 /root 的兼容软链，旧数据中写死的 /home/agent/... 绝对路径仍可解析。
 # - 破坏性变更：不要再与 docker-compose.yml 叠加使用（-f docker-compose.yml -f docker-compose.rootless.yml），
 #   叠加会合并出 rootless 镜像 + /home/agent 与 /root 两套挂载的混合配置。
 # - 已知限制：Claude Code 在 UID 0 下禁止 --dangerously-skip-permissions / bypassPermissions（交互模式不受影响）。
-#   如确需该模式（例如 multica-edge 无人值守调用 claude），可在 .env 中按需设置 IS_SANDBOX=1（默认关闭，风险见 .env.example）。
+#   如确需该模式（例如 multica-edge / paseo-server 无人值守调用 claude），可在 .env 中按需设置 IS_SANDBOX=1（默认关闭，风险见 .env.example）。
 
 x-common-runtime: &common-runtime
   restart: unless-stopped
@@ -141,7 +144,51 @@ services:
       - ./data/state/agents:/root/.agents
       - ./data/state/ssh:/root/.ssh
 
-  # 4. 独立无头 CDP 浏览器服务（lexmount/moli）
+  # 4. 继承 rootless agent 底座的 Paseo Server（内置 Web UI 与隔离 Node 24 运行时）
+  paseo-server:
+    <<: *common-runtime
+    profiles: ["paseo"]
+    build:
+      context: .
+      dockerfile: Dockerfile.paseo
+      additional_contexts:
+        agent_base: "service:agent"
+      args:
+        PASEO_VERSION: ${PASEO_VERSION:-latest}
+    image: ${PASEO_ROOTLESS_IMAGE:-agent-paseo:rootless-local}
+    container_name: paseo-server
+    hostname: ${CUSTOM_HOSTNAME:-agent-dev-node01}-paseo
+    networks:
+      - agent_net
+      - paseo_relay_net
+    environment:
+      CDP_URL: ${CDP_URL:-}
+      PASEO_LISTEN: "0.0.0.0:6767"
+      PASEO_WEB_UI_ENABLED: ${PASEO_WEB_UI_ENABLED:-true}
+      PASEO_HOSTNAMES: ${PASEO_HOSTNAMES:-}
+      PASEO_PASSWORD: ${PASEO_PASSWORD:-}
+      PASEO_RELAY_ENABLED: ${PASEO_RELAY_ENABLED:-false}
+      PASEO_RELAY_ENDPOINT: ${PASEO_RELAY_ENDPOINT:-}
+      PASEO_RELAY_USE_TLS: ${PASEO_RELAY_USE_TLS:-}
+      PASEO_RELAY_PUBLIC_ENDPOINT: ${PASEO_RELAY_PUBLIC_ENDPOINT:-}
+      PASEO_RELAY_PUBLIC_USE_TLS: ${PASEO_RELAY_PUBLIC_USE_TLS:-}
+    ports:
+      - "${PASEO_HOST_BIND:-127.0.0.1}:${PASEO_PORT:-6767}:6767"
+    volumes:
+      - ./data/workspace:/workspace
+      - ./data/mise:/root/.local/share/mise
+      - ./data/mise-cache:/root/.cache/mise
+      - ./config/mise.toml:/root/.config/mise/config.toml:ro
+      - ./data/state/gemini:/root/.gemini
+      - ./data/state/claude:/root/.claude
+      - ./data/state/codex:/root/.codex
+      - ./data/state/goose:/root/.config/goose
+      - ./data/state/pi:/root/.pi
+      - ./data/state/paseo:/root/.paseo
+      - ./data/state/agents:/root/.agents
+      - ./data/state/ssh:/root/.ssh
+
+  # 5. 独立无头 CDP 浏览器服务（lexmount/moli）
   #    通过 extends 直接复用 docker-compose.yml 中的唯一定义（Distroless 镜像、只读根文件系统、tmpfs、
   #    固定 IP、cap_drop 等安全配置），避免两份编排文件发生漂移；CI 会比对两侧解析结果是否一致
   moli:
@@ -149,10 +196,23 @@ services:
       file: docker-compose.yml
       service: moli
 
-# agent_net 必须在本文件中声明（extends 不会引入顶层 networks），须与 docker-compose.yml 保持一致（CI 比对）
+  # 6. 独立 Paseo WebSocket 中继服务（本地/内网联调用）
+  #    通过 extends 复用 docker-compose.yml 中的唯一定义（UID 10001、只读根文件系统、独立 paseo_relay_net）；
+  #    profiles 由被继承服务带入，CI 会比对两侧解析结果是否一致
+  paseo-relay:
+    extends:
+      file: docker-compose.yml
+      service: paseo-relay
+
+# agent_net 与 paseo_relay_net 必须在本文件中声明（extends 不会引入顶层 networks），须与 docker-compose.yml 保持一致（CI 比对）
 networks:
   agent_net:
     driver: bridge
     ipam:
       config:
         - subnet: 172.28.0.0/24
+  paseo_relay_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.31.0.0/24
