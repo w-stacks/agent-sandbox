@@ -30,6 +30,7 @@ x-common-volumes: &common-volumes
   - ./data/state/goose:/home/agent/.config/goose
   - ./data/state/pi:/home/agent/.pi
   - ./data/state/agents:/home/agent/.agents
+  - ./data/state/ssh:/home/agent/.ssh
 
 services:
   # 1. 底座镜像与默认交互式工作站
@@ -87,6 +88,7 @@ services:
       - ./data/state/multica:/home/agent/.multica
       - ./data/state/multica-workspaces:/home/agent/multica_workspaces_container
       - ./data/state/agents:/home/agent/.agents
+      - ./data/state/ssh:/home/agent/.ssh
 
   # 3. 继承 agent 底座的 Orca Remote Server
   orca-server:
@@ -119,6 +121,7 @@ services:
       - ./data/state/pi:/home/agent/.pi
       - ./data/state/orca:/home/agent/.config/orca
       - ./data/state/agents:/home/agent/.agents
+      - ./data/state/ssh:/home/agent/.ssh
 
   # 4. 独立无头 CDP 浏览器服务（lexmount/moli）
   moli:
