@@ -50,6 +50,7 @@ x-common-volumes: &common-volumes
   - ./data/state/goose:/root/.config/goose
   - ./data/state/pi:/root/.pi
   - ./data/state/agents:/root/.agents
+  - ./data/state/ssh:/root/.ssh
 
 services:
   # 1. Rootless 底座镜像与默认交互式工作站（UID 0 / /root）
@@ -105,6 +106,7 @@ services:
       - ./data/state/multica:/root/.multica
       - ./data/state/multica-workspaces:/root/multica_workspaces_container
       - ./data/state/agents:/root/.agents
+      - ./data/state/ssh:/root/.ssh
 
   # 3. 继承 rootless agent 底座的 Orca Remote Server
   orca-server:
@@ -137,6 +139,7 @@ services:
       - ./data/state/pi:/root/.pi
       - ./data/state/orca:/root/.config/orca
       - ./data/state/agents:/root/.agents
+      - ./data/state/ssh:/root/.ssh
 
   # 4. 独立无头 CDP 浏览器服务（lexmount/moli）
   #    通过 extends 直接复用 docker-compose.yml 中的唯一定义（Distroless 镜像、只读根文件系统、tmpfs、

@@ -183,6 +183,17 @@ if [ "${ROOTFUL_VIEW}" != "${ROOTLESS_VIEW}" ]; then
 fi
 echo "[OK] Rootful and rootless stacks share identical moli, agent_net and runtime security settings"
 
+# Verify all 3 agent services mount ./data/state/ssh in both stacks
+for svc in agent multica-edge orca-server; do
+    docker compose --profile multica --profile orca config --format json \
+        | jq -e --arg s "${svc}" '.services[$s].volumes[] | select(.target == "/home/agent/.ssh")' >/dev/null \
+        || fail "docker-compose.yml service '${svc}' is missing /home/agent/.ssh volume mount"
+    docker compose -f docker-compose.rootless.yml --profile multica --profile orca config --format json \
+        | jq -e --arg s "${svc}" '.services[$s].volumes[] | select(.target == "/root/.ssh")' >/dev/null \
+        || fail "docker-compose.rootless.yml service '${svc}' is missing /root/.ssh volume mount"
+done
+echo "[OK] All 3 agent services mount ./data/state/ssh in both rootful and rootless stacks"
+
 standalone_compose docker-compose.yml config --quiet
 standalone_compose client-example.compose.yml config --quiet
 public_compose config --quiet
@@ -199,8 +210,9 @@ log "Phase 2: Build All 4 Images (agent:full, multica, orca, moli-distroless)"
 
 mkdir -p data/workspace data/mise data/mise-cache \
     data/state/gemini data/state/claude data/state/codex data/state/goose \
-    data/state/pi data/state/agents data/state/multica \
+    data/state/pi data/state/agents data/state/ssh data/state/multica \
     data/state/multica-workspaces data/state/orca
+chmod 775 data/state/ssh
 sudo chown -R 1000:1000 data
 
 docker compose --profile multica --profile orca build
@@ -266,6 +278,79 @@ if printf '%s' "${AGENT_LOGS}" | grep -q "\[agent-sandbox\] WARN"; then
 fi
 echo "[OK] No ownership/rootless warnings on correctly configured rootful stack"
 
+# Verify ~/.ssh persistence across container recreate, automatic OpenSSH permission tightening,
+# :ro mount silence, and Git native identity env vars (valid + misconfiguration warnings)
+docker compose exec -T agent sh -c '
+    set -euo pipefail
+    test "$(stat -c "%a" "${HOME}/.ssh")" = "700"
+    ssh-keygen -q -t ed25519 -N "" -f "${HOME}/.ssh/ci_test_key"
+    printf "Host ci-example\n  User git\n  IdentityFile ~/.ssh/ci_test_key\n" > "${HOME}/.ssh/config"
+    echo "ci-example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest" > "${HOME}/.ssh/known_hosts"
+    chmod 775 "${HOME}/.ssh"
+    chmod 664 "${HOME}/.ssh/config"
+    chmod 644 "${HOME}/.ssh/ci_test_key" "${HOME}/.ssh/ci_test_key.pub" "${HOME}/.ssh/known_hosts"
+'
+docker compose up -d --force-recreate --no-deps agent
+AGENT_READY=false
+for _ in $(seq 1 30); do
+    if docker compose exec -T agent pgrep -x sleep >/dev/null 2>&1; then
+        AGENT_READY=true
+        break
+    fi
+    sleep 1
+done
+test "${AGENT_READY}" = "true" || fail "Recreated rootful agent did not finish entrypoint within 30s"
+AGENT_RECREATE_LOGS="$(docker logs agent-workstation 2>&1 || true)"
+if printf '%s' "${AGENT_RECREATE_LOGS}" | grep -q "\[agent-sandbox\] WARN"; then
+    echo "${AGENT_RECREATE_LOGS}"
+    fail "Recreated rootful agent must not emit [agent-sandbox] WARN messages"
+fi
+docker compose exec -T agent sh -c '
+    set -euo pipefail
+    test "$(stat -c "%a" "${HOME}/.ssh")" = "700"
+    test "$(stat -c "%a" "${HOME}/.ssh/config")" = "644"
+    test "$(stat -c "%a" "${HOME}/.ssh/ci_test_key")" = "600"
+    test "$(stat -c "%a" "${HOME}/.ssh/ci_test_key.pub")" = "644"
+    test "$(stat -c "%a" "${HOME}/.ssh/known_hosts")" = "644"
+    ssh -G ci-example | grep -qx "user git"
+'
+SSH_RO_OUT="$(docker run --rm --network none \
+    -v "${ROOT_DIR}/data/state/ssh:/home/agent/.ssh:ro" \
+    agent-workstation:local true 2>&1)"
+if printf '%s' "${SSH_RO_OUT}" | grep -q "\[agent-sandbox\] WARN"; then
+    echo "${SSH_RO_OUT}"
+    fail "Read-only ~/.ssh:ro mount must not emit [agent-sandbox] WARN messages"
+fi
+echo "[OK] ~/.ssh persistence across recreate, permission tightening, and :ro mount handling verified"
+
+GIT_ENV_OUT="$(docker compose run --rm --no-deps -T \
+    -e GIT_AUTHOR_NAME="CI Bot" \
+    -e GIT_AUTHOR_EMAIL="ci-bot@example.com" \
+    -e GIT_COMMITTER_NAME="CI Bot" \
+    -e GIT_COMMITTER_EMAIL="ci-bot@example.com" \
+    agent sh -c '
+        set -euo pipefail
+        tmpd="$(mktemp -d)"
+        trap "rm -rf \"${tmpd}\"" EXIT
+        git -C "${tmpd}" init -q
+        echo hi > "${tmpd}/file.txt"
+        git -C "${tmpd}" add file.txt
+        git -C "${tmpd}" commit -q -m "env ident test"
+        test "$(git -C "${tmpd}" log -1 --format="%an <%ae> / %cn <%ce>")" = "CI Bot <ci-bot@example.com> / CI Bot <ci-bot@example.com>"
+    ' 2>&1)"
+if printf '%s' "${GIT_ENV_OUT}" | grep -q "\[agent-sandbox\] WARN"; then
+    echo "${GIT_ENV_OUT}"
+    fail "Valid GIT_AUTHOR_*/GIT_COMMITTER_* must not emit [agent-sandbox] WARN messages"
+fi
+GIT_EMPTY_WARN="$(docker compose run --rm --no-deps -T -e GIT_AUTHOR_NAME="" agent true 2>&1)"
+printf '%s' "${GIT_EMPTY_WARN}" | grep -q "Empty Git identity env var(s) detected: GIT_AUTHOR_NAME" \
+    || { echo "${GIT_EMPTY_WARN}"; fail "Empty GIT_AUTHOR_NAME did not trigger expected warning"; }
+GIT_PARTIAL_WARN="$(docker compose run --rm --no-deps -T \
+    -e GIT_AUTHOR_NAME="CI Bot" -e GIT_AUTHOR_EMAIL="ci-bot@example.com" agent true 2>&1)"
+printf '%s' "${GIT_PARTIAL_WARN}" | grep -q "Incomplete Git identity env vars" \
+    || { echo "${GIT_PARTIAL_WARN}"; fail "Partial GIT_AUTHOR_* without GIT_COMMITTER_* did not trigger expected warning"; }
+echo "[OK] Git native identity env vars and misconfiguration warnings verified"
+
 # Control: as non-root UID 1000, Claude Code must NOT apply its root restriction to --dangerously-skip-permissions
 CLAUDE_ROOTFUL_OUT="$(docker compose exec -T agent sh -c 'timeout 60 claude -p ping --dangerously-skip-permissions </dev/null' 2>&1 || true)"
 echo "--- claude -p --dangerously-skip-permissions as UID 1000 (unauthenticated) ---"
@@ -309,6 +394,8 @@ docker rm -f "${FIXTURE_CONTAINER}" >/dev/null
 log "Phase 4: Multica Edge Functional Tests"
 
 docker compose --profile multica run --rm -T --entrypoint multica multica-edge version
+docker compose --profile multica run --rm --no-deps -T --entrypoint sh multica-edge -c 'test -f "${HOME}/.ssh/ci_test_key.pub"'
+echo "[OK] multica-edge shares persisted ./data/state/ssh"
 
 AUTH_HELP="$(docker compose --profile multica run --rm -T --entrypoint multica multica-edge auth --help 2>&1 || true)"
 echo "${AUTH_HELP}"
@@ -366,6 +453,9 @@ echo "[OK] Multica unauthenticated startup guidance & one-shot CLI verified"
 log "Phase 5: Orca Remote Server Functional Tests"
 
 docker compose --profile orca run --rm -T --entrypoint orca-ide orca-server --version
+docker compose --profile orca run --rm --no-deps -T --entrypoint sh orca-server -c 'test -f "${HOME}/.ssh/ci_test_key.pub"'
+echo "[OK] orca-server shares persisted ./data/state/ssh"
+docker compose exec -T agent sh -c 'rm -f "${HOME}/.ssh/ci_test_key" "${HOME}/.ssh/ci_test_key.pub" "${HOME}/.ssh/config" "${HOME}/.ssh/known_hosts"'
 
 docker compose --profile orca up -d orca-server
 ORCA_READY=false

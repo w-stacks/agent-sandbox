@@ -137,6 +137,10 @@ Every item below stems from a resolved production issue. Do not regress these fi
     * **Cause:** The standalone rootless stack must mirror the rootful stack's `moli`, `agent_net`, and runtime security settings; hand-maintained copies drift silently and can violate §1.2.
     * **Rule:** Reuse `moli` via `extends: { file: docker-compose.yml, service: moli }` (never copy it), keep `agent_net` identical, and keep the CI drift guard in `tests/run-functional-tests.sh` (compares `docker compose config --format json` views of `moli`, `networks`, and `init`/`restart`/`cap_drop`/`security_opt`/`deploy`/`networks`/`depends_on` of the agent services). Never stack the two files.
 
+20. **Persisted `~/.ssh` OpenSSH Strict Permissions & Git Identity Env Vars (`entrypoint.sh`, `.env.example`)**
+    * **Cause:** Host `mkdir -p data/state/ssh` typically creates `0755`/`0775` under default umask, and copied `config` / private keys with group/world permissions are rejected by OpenSSH; conversely, read-only override mounts (`~/.ssh:ro`) would trigger false-positive write warnings if `check_mount_ownership()` probes them. For Git identity via native env vars (`GIT_AUTHOR_*`/`GIT_COMMITTER_*`), passing empty strings (e.g. `GIT_AUTHOR_NAME=` or `${GIT_AUTHOR_NAME:-}` in Compose `environment:`) breaks `git commit` with `fatal: empty ident name`, and setting only `GIT_AUTHOR_*` without `GIT_COMMITTER_*` fails when `~/.gitconfig` is absent.
+    * **Rule:** Pre-create `${APP_HOME}/.ssh` with mode `700` in `Dockerfile.agent` and mount `./data/state/ssh` across all 3 agent services in both stacks. In `entrypoint.sh`, inspect `/proc/self/mountinfo` options to skip `:ro` mounts during ownership/write probes and permission tightening; on writable `~/.ssh`, non-fatally tighten dir to `700`, `config` with `chmod go-w`, and PEM private keys (matching `-----BEGIN *PRIVATE KEY-----`) to `600` without touching `.pub`/`known_hosts`. Keep `GIT_AUTHOR_*`/`GIT_COMMITTER_*` commented out in `.env.example` (never default them to empty strings in Compose `environment:`) and warn at startup if empty or partially set.
+
 ---
 
 ## 3. Common Development, Build & Verification Commands
@@ -149,7 +153,7 @@ cp .env.example .env
 
 # 2. Pre-create persistent host directories and align ownership with PUID:PGID (rootful Docker)
 mkdir -p data/workspace data/mise data/mise-cache \
-  data/state/{gemini,claude,codex,goose,pi,agents,multica,multica-workspaces,orca}
+  data/state/{gemini,claude,codex,goose,pi,agents,ssh,multica,multica-workspaces,orca}
 sudo chown -R 1000:1000 data
 
 # 3. Validate syntax, build, and start
@@ -228,5 +232,5 @@ docker compose --profile multica run --rm --entrypoint multica multica-edge vers
 * **Workspace:** Project source lives under `/workspace` (host `./data/workspace`) and is pre-trusted by `mise`.
 * **Language Runtimes:** Install Node.js, Python, Go, etc. on demand via `mise use <tool>@<ver>` or `mise install`. Runtimes persist in `${HOME}/.local/share/mise` (`/home/agent/.local/share/mise` in rootful, `/root/.local/share/mise` in rootless).
 * **Browser Automation:** Prefer connecting to `$CDP_URL` (default `http://172.28.0.10:9222`) using CDP, WebDriver Classic, or WebDriver BiDi against the built-in `moli` service rather than downloading heavy Chromium binaries inside the agent container.
-* **Persistent State Directories:** `${HOME}/{.gemini,.claude,.codex,.config/goose,.pi,.agents,.multica,.config/orca}` are bind-mounted to the host. Never install upgradeable application binaries inside these state directories.
+* **Persistent State Directories:** `${HOME}/{.gemini,.claude,.codex,.config/goose,.pi,.agents,.ssh,.multica,.config/orca}` are bind-mounted to the host. Never install upgradeable application binaries inside these state directories. Git commit identity is configured via optional native env vars (`GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`) in `.env`.
 * **Rootless Mode:** Under `docker-compose.rootless.yml` (`:rootless` images) you run as UID `0` with `HOME=/root` and without capabilities (`cap_drop: [ALL]`); `/root` and `/root/.local/bin` are natively owned by `0:0` and writable, while Claude Code still refuses `--dangerously-skip-permissions` unless `IS_SANDBOX=1` is set.
