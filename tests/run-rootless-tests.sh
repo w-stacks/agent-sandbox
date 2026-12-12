@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end functional tests for agent-sandbox under REAL Rootless Docker.
+# End-to-end functional tests for agent-sandbox :rootless images under REAL Rootless Docker.
 # CI ONLY: overwrites .env and tears down stacks against the active Rootless Docker daemon.
 set -euo pipefail
 
@@ -13,6 +13,7 @@ cd "${ROOT_DIR}"
 
 FIXTURE_CONTAINER="ci-rootless-http-fixture"
 FIXTURE_MARKER="agent-sandbox-rootless-fixture-ok"
+ROOTFUL_WARN_IMAGE="agent-workstation:rootful-warn-test"
 HOST_UID="$(id -u)"
 HOST_GID="$(id -g)"
 
@@ -41,7 +42,7 @@ summary_block() {
 }
 
 rc_compose() {
-    docker compose -f docker-compose.yml -f docker-compose.rootless.yml "$@"
+    docker compose -f docker-compose.rootless.yml "$@"
 }
 
 cleanup() {
@@ -56,6 +57,7 @@ cleanup() {
         done
     fi
     docker rm -f "${FIXTURE_CONTAINER}" >/dev/null 2>&1
+    docker image rm -f "${ROOTFUL_WARN_IMAGE}" >/dev/null 2>&1
     rc_compose --profile multica --profile orca down -v --remove-orphans >/dev/null 2>&1
     exit "${exit_code}"
 }
@@ -99,9 +101,9 @@ EOF
 rc_compose --profile multica --profile orca config --quiet
 
 # ==============================================================================
-# Phase 2: Create Host Data Dirs WITHOUT sudo chown & Build All 4 Images
+# Phase 2: Create Host Data Dirs WITHOUT sudo chown & Build All 4 Rootless Images
 # ==============================================================================
-log "Phase 2: Create Data Dirs (no sudo) & Build All 4 Images"
+log "Phase 2: Create Data Dirs (no sudo) & Build All 4 Rootless Stack Images"
 
 mkdir -p data/workspace data/mise data/mise-cache \
     data/state/gemini data/state/claude data/state/codex data/state/goose \
@@ -109,38 +111,55 @@ mkdir -p data/workspace data/mise data/mise-cache \
     data/state/multica-workspaces data/state/orca
 
 rc_compose --profile multica --profile orca build
-echo "[OK] All 4 images built under Rootless Docker"
+echo "[OK] All 4 images built under Rootless Docker (:rootless-local + moli)"
 
 # ==============================================================================
-# Phase 2b: Legacy Data Migration & Missing-Override Detection
+# Phase 2b: Legacy Data Migration, Rootful-Image Warning & Codex Symlink Migration
 #   Reproduce the original problem (container UID 1000 -> host subuid), verify warnings,
-#   then verify scripts/rootless-fix-data-ownership.sh restores host-user ownership.
+#   verify stale /home/agent codex symlink migration to /root, and verify migration script.
 # ==============================================================================
-log "Phase 2b: Legacy Data Migration & Missing-Override Detection"
+log "Phase 2b: Legacy Data Migration, Rootful-Image Warning & Codex Symlink Migration"
 
-# Simulate legacy data previously written by container UID 1000 (host subuid) under Rootless Docker
+# Build a lightweight rootful image (reuses base-common cache) to verify the userns warning
+docker build \
+    --build-arg RUNTIME_MODE=rootful \
+    --build-arg INSTALL_ANTIGRAVITY=false \
+    -t "${ROOTFUL_WARN_IMAGE}" \
+    -f Dockerfile.agent .
+
+# Simulate legacy data previously written by container UID 1000 (host subuid) under Rootless Docker,
+# plus a legacy Codex symlink and a legacy absolute-path reference pointing to the old /home/agent path
+ln -s /home/agent/.local/share/codex/packages data/state/codex/packages
+mkdir -p data/state/multica-workspaces/legacy-ws
+echo legacy-ws-ok > data/state/multica-workspaces/legacy-ws/marker.txt
+ln -s /home/agent/multica_workspaces_container/legacy-ws data/state/multica/legacy-ws-link
 docker run --rm --network none -v "${ROOT_DIR}/data:/data" busybox:1.37 chown -hR 1000:1000 /data
 LEGACY_OWNER="$(stat -c '%u' data/workspace)"
 [ "${LEGACY_OWNER}" != "${HOST_UID}" ] || fail "Legacy simulation failed: data/workspace still owned by host user"
 echo "Legacy data owner on host: ${LEGACY_OWNER} (host user is ${HOST_UID})"
 
-# Without the override: container runs as UID 1000 -> must warn about the missing rootless override
+# Running the rootful UID 1000 image under Rootless Docker must warn to use docker-compose.rootless.yml
 set +e
-NO_OVERRIDE_OUT="$(docker compose run --rm --no-deps -T agent sh -c '
-    echo legacy > /workspace/legacy.txt
-    mkdir -p "${HOME}/.gemini/legacy" && echo legacy > "${HOME}/.gemini/legacy/state.txt"
-' 2>&1)"
-NO_OVERRIDE_RC=$?
+ROOTFUL_ON_ROOTLESS_OUT="$(docker run --rm --network none \
+    -v "${ROOT_DIR}/data/workspace:/workspace" \
+    -v "${ROOT_DIR}/data/state/gemini:/home/agent/.gemini" \
+    "${ROOTFUL_WARN_IMAGE}" sh -c '
+        echo legacy > /workspace/legacy.txt
+        mkdir -p "${HOME}/.gemini/legacy" && echo legacy > "${HOME}/.gemini/legacy/state.txt"
+    ' 2>&1)"
+ROOTFUL_ON_ROOTLESS_RC=$?
 set -e
-echo "${NO_OVERRIDE_OUT}"
-[ "${NO_OVERRIDE_RC}" -eq 0 ] || fail "Legacy (no-override) run failed unexpectedly"
-printf '%s' "${NO_OVERRIDE_OUT}" | grep -q "inside a user namespace (Rootless Docker or userns-remap)" \
-    || fail "Missing-override warning was not printed under Rootless Docker"
+echo "${ROOTFUL_ON_ROOTLESS_OUT}"
+[ "${ROOTFUL_ON_ROOTLESS_RC}" -eq 0 ] || fail "Legacy rootful-image run failed unexpectedly"
+printf '%s' "${ROOTFUL_ON_ROOTLESS_OUT}" | grep -q "inside a user namespace (Rootless Docker or userns-remap)" \
+    || fail "Missing-rootless-image warning was not printed under Rootless Docker"
+printf '%s' "${ROOTFUL_ON_ROOTLESS_OUT}" | grep -q "docker compose -f docker-compose.rootless.yml up -d" \
+    || fail "Warning did not point to standalone docker-compose.rootless.yml"
 [ "$(stat -c '%u' data/workspace/legacy.txt)" != "${HOST_UID}" ] \
     || fail "Expected legacy file to be owned by a host subuid (original problem not reproduced)"
-echo "[OK] Original ownership mismatch reproduced and missing-override warning printed"
+echo "[OK] Original ownership mismatch reproduced and rootful-on-rootless warning printed"
 
-# With the override but before migration: UID 0 (no CAP_DAC_OVERRIDE) must warn and be unable to write legacy files
+# With :rootless image before migration: UID 0 (no CAP_DAC_OVERRIDE) must warn and be unable to write legacy files
 set +e
 PRE_MIGRATE_OUT="$(rc_compose run --rm --no-deps -T agent sh -c 'echo new >> /workspace/legacy.txt' 2>&1)"
 PRE_MIGRATE_RC=$?
@@ -153,15 +172,23 @@ printf '%s' "${PRE_MIGRATE_OUT}" | grep -q "scripts/rootless-fix-data-ownership.
     || fail "Ownership warning did not point to the migration script"
 echo "[OK] Pre-migration ownership warning printed with migration guidance"
 
-# Run the migration script and verify everything is owned by the host user
+# Run the migration script and verify everything is owned by the host user (including symlink itself)
 bash scripts/rootless-fix-data-ownership.sh
 LEFTOVER="$(find data \( ! -uid "${HOST_UID}" -o ! -gid "${HOST_GID}" \) -print -quit)"
 test -z "${LEFTOVER}" || fail "Files still not owned by host user after migration: ${LEFTOVER}"
 
 POST_MIGRATE_OUT="$(rc_compose run --rm --no-deps -T agent sh -c '
+    set -euo pipefail
     echo migrated >> /workspace/legacy.txt
     echo migrated >> "${HOME}/.gemini/legacy/state.txt"
+    test "$(readlink "${HOME}/.codex/packages")" = "/root/.local/share/codex/packages"
 ' 2>&1)"
+# Legacy absolute /home/agent/... references must still resolve inside the :rootless multica image
+LEGACY_PATH_OUT="$(rc_compose --profile multica run --rm --no-deps -T --entrypoint cat multica-edge \
+    /root/.multica/legacy-ws-link/marker.txt 2>&1 | tr -d '\r' | tail -n 1 || true)"
+test "${LEGACY_PATH_OUT}" = "legacy-ws-ok" \
+    || fail "Legacy /home/agent absolute path did not resolve via the /home/agent -> /root compat symlink (got '${LEGACY_PATH_OUT}')"
+rm -rf data/state/multica/legacy-ws-link data/state/multica-workspaces/legacy-ws
 echo "${POST_MIGRATE_OUT}"
 if printf '%s' "${POST_MIGRATE_OUT}" | grep -q "\[agent-sandbox\] WARN"; then
     fail "Warnings still printed after migration"
@@ -170,12 +197,12 @@ echo "host edit after migration" >> data/workspace/legacy.txt
 grep -q "migrated" data/workspace/legacy.txt
 grep -q "migrated" data/state/gemini/legacy/state.txt
 rm -rf data/workspace/legacy.txt data/state/gemini/legacy
-echo "[OK] Migration script restored host-user ownership; container and host can both write without sudo"
+echo "[OK] Migration script restored host-user ownership and migrated stale /home/agent codex symlink to /root"
 
 # ==============================================================================
-# Phase 3: Agent + Distroless moli Startup, Bidirectional File Ownership & CLIs
+# Phase 3: Agent (:rootless /root) + Distroless moli, Native Writeability & CLIs
 # ==============================================================================
-log "Phase 3: Bidirectional File Ownership, zsh & All 5 CLIs under Rootless Docker"
+log "Phase 3: /root Native Writeability, Bidirectional Ownership, zsh & All 5 CLIs"
 
 rc_compose up -d agent moli
 
@@ -208,20 +235,42 @@ if docker exec moli-browser /bin/sh -c true >/dev/null 2>&1; then
     fail "moli-browser must not contain /bin/sh (Distroless)"
 fi
 
-# Verify UID 0 inside user namespace maps to host user, HOME=/home/agent, zsh + CLIs work with cap_drop: ALL
+# Verify UID 0 inside user namespace, standard /root home, full native writeability under cap_drop: ALL,
+# clean zsh startup without ZSH_DISABLE_COMPFIX, and all 5 Coding Agent CLIs
 ZSH_OUT="$(rc_compose exec -T agent zsh -i -c '
     set -euo pipefail
     test "$(id -u)" = "0"
     test "$(id -g)" = "0"
-    test "${HOME}" = "/home/agent"
+    test "${HOME}" = "/root"
+    test -z "${ZSH_DISABLE_COMPFIX:-}"
+    getent passwd root | grep -q ":/root:/usr/bin/zsh$"
     cat /proc/self/uid_map
+
+    # /home/agent compatibility symlink: legacy absolute paths resolve to the mounted /root/... dirs
+    test -L /home/agent
+    test "$(readlink /home/agent)" = "/root"
+    test "$(cd /home/agent/.gemini && pwd -P)" = "/root/.gemini"
+    test -f /home/agent/.gemini/antigravity-cli/settings.json
+
+    # Native 0:0 ownership & full writeability of /root and ~/.local/bin under cap_drop: ALL
+    for p in /root /root/.local /root/.local/bin /root/.local/share /root/.config /root/.oh-my-zsh /root/.zshrc; do
+        test "$(stat -c "%u:%g" "${p}")" = "0:0"
+    done
+    printf "#!/bin/sh\necho custom-tool-ok\n" > /root/.local/bin/custom-tool-test
+    chmod +x /root/.local/bin/custom-tool-test
+    test "$(custom-tool-test)" = "custom-tool-ok"
+    mkdir -p /root/.local/share/custom-service /root/.config/custom-service
+    echo ok > /root/.local/share/custom-service/state.txt
+    echo ok > /root/.config/custom-service/config.toml
+    rm -rf /root/.local/bin/custom-tool-test /root/.local/share/custom-service /root/.config/custom-service
+
     touch "${HOME}/.zsh_history"
     mkdir -p "${HOME}/.local/state/mise"
     mise --version
     agy --version
-    test -f "${HOME}/.gemini/antigravity-cli/settings.json"
+    test -f "/root/.gemini/antigravity-cli/settings.json"
     claude --version
-    test -L "${HOME}/.codex/packages"
+    test "$(readlink /root/.codex/packages)" = "/root/.local/share/codex/packages"
     codex --version
     goose --version
     pi --version
@@ -234,16 +283,15 @@ ZSH_OUT="$(rc_compose exec -T agent zsh -i -c '
 ' 2>&1)"
 echo "${ZSH_OUT}"
 if printf '%s' "${ZSH_OUT}" | grep -qi "Insecure completion-dependent directories"; then
-    fail "oh-my-zsh emitted compfix warning under Rootless UID 0"
+    fail "oh-my-zsh emitted compfix warning in :rootless image"
 fi
 if printf '%s' "${ZSH_OUT}" | grep -qiE "permission denied|\[agent-sandbox\] WARN"; then
-    fail "zsh startup under Rootless UID 0 emitted permission errors or ownership warnings"
+    fail "zsh startup or /root writeability test emitted permission errors or ownership warnings"
 fi
-echo "[OK] zsh, oh-my-zsh, mise, and all 5 CLIs work under Rootless UID 0 with cap_drop: ALL"
+echo "[OK] /root native writeability, zsh (without ZSH_DISABLE_COMPFIX), mise, and all 5 CLIs verified under cap_drop: ALL"
 
-# Claude Code under Rootless UID 0: auto-updater disabled; root restriction applies by default and
-# is lifted only with the opt-in IS_SANDBOX=1. Checked in agent and multica-edge (the daemon's
-# claude child processes inherit the container environment).
+# Claude Code under :rootless UID 0: DISABLE_AUTOUPDATER is no longer forced (since /root/.local is 0:0 writable);
+# root restriction applies by default and is lifted only with the opt-in IS_SANDBOX=1.
 # Usage: claude_run <service> [extra compose run args...] -- <entrypoint> [args...]
 # Uses an explicit --entrypoint binary (never --entrypoint "", see AGENTS.md #12).
 claude_run() {
@@ -265,8 +313,8 @@ claude_run() {
 check_claude_root_mode() {
     local svc="$1"
     local out_default autoupd
-    autoupd="$(claude_run "${svc}" -- printenv DISABLE_AUTOUPDATER 2>/dev/null | tr -d '\r' | tail -n 1 || true)"
-    test "${autoupd}" = "1" || fail "${svc}: DISABLE_AUTOUPDATER should be 1 under docker-compose.rootless.yml (got '${autoupd}')"
+    autoupd="$(claude_run "${svc}" -- sh -c 'printf "%s" "${DISABLE_AUTOUPDATER:-}"' 2>/dev/null | tr -d '\r' | tail -n 1 || true)"
+    test -z "${autoupd}" || fail "${svc}: DISABLE_AUTOUPDATER should not be forced in :rootless (got '${autoupd}')"
 
     out_default="$(claude_run "${svc}" -- sh -c 'timeout 60 claude -p ping --dangerously-skip-permissions </dev/null' 2>&1 || true)"
     echo "--- ${svc}: claude --dangerously-skip-permissions as UID 0 (default) ---"
@@ -274,7 +322,7 @@ check_claude_root_mode() {
     summary_block "${svc}: claude --dangerously-skip-permissions as UID 0 (default)" "$(printf '%s\n' "${out_default}" | tail -n 10)"
     printf '%s' "${out_default}" | grep -q "cannot be used with root/sudo privileges" \
         || fail "${svc}: expected Claude Code root restriction without IS_SANDBOX"
-    echo "[OK] ${svc}: auto-updater disabled and root restriction active by default"
+    echo "[OK] ${svc}: DISABLE_AUTOUPDATER not forced and root restriction active by default"
 }
 
 check_claude_sandbox_optin() {
@@ -347,15 +395,22 @@ docker rm -f "${FIXTURE_CONTAINER}" >/dev/null
 echo "[OK] Distroless moli fetch verified under Rootless Docker"
 
 # ==============================================================================
-# Phase 4: Multica Edge & Orca Server under Rootless Docker
+# Phase 4: Multica Edge (:rootless) & Orca Server (:rootless) under Rootless Docker
 # ==============================================================================
-log "Phase 4: Multica Edge & Orca Server under Rootless Docker"
+log "Phase 4: Multica Edge & Orca Server (:rootless) under Rootless Docker"
 
+MULTICA_PATH="$(rc_compose --profile multica run --rm --no-deps -T --entrypoint sh multica-edge -c 'command -v multica' | tr -d '\r' | tail -n 1)"
+test -n "${MULTICA_PATH}" || fail "multica binary not found in PATH"
+case "${MULTICA_PATH}" in
+    /home/agent/*) fail "Expected multica outside /home/agent in :rootless image, got '${MULTICA_PATH}'" ;;
+esac
+MULTICA_OWNER="$(rc_compose --profile multica run --rm --no-deps -T --entrypoint sh multica-edge -c 'stat -c "%u:%g" "$(command -v multica)"' | tr -d '\r' | tail -n 1)"
+test "${MULTICA_OWNER}" = "0:0" || fail "Expected multica owned by 0:0 in :rootless image, got '${MULTICA_OWNER}' (${MULTICA_PATH})"
 rc_compose --profile multica run --rm -T --entrypoint multica multica-edge version
 
 set +e
 # NOTE: `timeout` cannot execute shell functions (rc_compose), so call the docker binary directly
-MULTICA_OUT="$(timeout 120 docker compose -f docker-compose.yml -f docker-compose.rootless.yml \
+MULTICA_OUT="$(timeout 120 docker compose -f docker-compose.rootless.yml \
     --profile multica run --rm -T multica-edge 2>&1)"
 MULTICA_RC=$?
 set -e
@@ -366,11 +421,16 @@ summary_block "multica-edge unauthenticated startup under Rootless Docker (rc=${
 [ "${MULTICA_RC}" -ne 0 ] || fail "Unauthenticated multica-edge should exit non-zero"
 printf '%s' "${MULTICA_OUT}" | grep -q "Multica CLI is not authenticated" \
     || fail "Unauthenticated multica-edge under Rootless Docker did not print login guidance (may have been blocked by uid_map guard)"
+printf '%s' "${MULTICA_OUT}" | grep -q -- "docker compose -f docker-compose.rootless.yml --profile multica run --rm --entrypoint multica multica-edge" \
+    || fail "Rootless login guidance must point to docker-compose.rootless.yml (otherwise users start the UID 1000 image)"
 if printf '%s' "${MULTICA_OUT}" | grep -q "Refusing to start as UID 0"; then
     fail "uid_map guard wrongly refused multica-edge under Rootless Docker"
 fi
-echo "[OK] multica-edge passed uid_map guard and printed login guidance under Rootless Docker"
+echo "[OK] multica-edge (:rootless) passed uid_map guard and printed login guidance under Rootless Docker"
 
+ORCA_DATA_PATH="$(rc_compose --profile orca run --rm --no-deps -T --entrypoint printenv orca-server ORCA_USER_DATA_PATH | tr -d '\r' | tail -n 1)"
+test "${ORCA_DATA_PATH}" = "/root/.config/orca" \
+    || fail "Expected ORCA_USER_DATA_PATH=/root/.config/orca in :rootless image, got '${ORCA_DATA_PATH}'"
 rc_compose --profile orca run --rm -T --entrypoint orca-ide orca-server --version
 rc_compose --profile orca up -d orca-server
 ORCA_READY=false
@@ -387,6 +447,6 @@ test "${ORCA_READY}" = "true" || fail "orca-server did not log startup/pairing o
 # Verify any files written by orca-server under ./data/state/orca belong to host user (no sudo needed to read/delete)
 BAD_OWNERS="$(find data/state/orca -mindepth 1 \( ! -uid "${HOST_UID}" -o ! -gid "${HOST_GID}" \) 2>/dev/null || true)"
 test -z "${BAD_OWNERS}" || fail "Found orca state files not owned by host user ${HOST_UID}:${HOST_GID}: ${BAD_OWNERS}"
-echo "[OK] orca-server verified under Rootless Docker with matching host ownership"
+echo "[OK] orca-server (:rootless) verified under Rootless Docker with matching host ownership"
 
 log "ALL ROOTLESS DOCKER FUNCTIONAL TESTS PASSED!"

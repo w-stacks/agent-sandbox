@@ -39,6 +39,7 @@ services:
       context: .
       dockerfile: Dockerfile.agent
       args:
+        RUNTIME_MODE: rootful
         PUID: ${PUID:-1000}
         PGID: ${PGID:-1000}
         INSTALL_BUILD_TOOLS: ${INSTALL_BUILD_TOOLS:-false}

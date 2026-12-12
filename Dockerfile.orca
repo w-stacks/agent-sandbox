@@ -6,7 +6,7 @@ LABEL org.opencontainers.image.title="Orca Remote Server"
 
 ARG TARGETARCH
 
-ENV ORCA_USER_DATA_PATH=/home/agent/.config/orca \
+ENV ORCA_USER_DATA_PATH="${APP_HOME}/.config/orca" \
     PATH="/opt/orca-server/bin:${PATH}"
 
 USER root

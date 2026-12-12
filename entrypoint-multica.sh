@@ -7,16 +7,22 @@ set -euo pipefail
 MULTICA_PROFILE=(--profile container)
 
 print_login_guidance() {
-    cat >&2 <<'EOF'
+    # entrypoint.sh 已在 Rootful Docker 下拒绝 UID 0，因此此处 UID 0 必然是 Rootless Docker + :rootless 镜像，
+    # 提示命令必须指向 docker-compose.rootless.yml，否则用户会在 Rootless 守护进程上误起 UID 1000 镜像并以 subuid 写入凭据
+    local compose="docker compose"
+    if [ "$(id -u)" -eq 0 ]; then
+        compose="docker compose -f docker-compose.rootless.yml"
+    fi
+    cat >&2 <<EOF
 [multica-edge] ERROR: Multica CLI is not authenticated (profile: container).
 The daemon cannot start until you log in. Choose one of the following options:
 
   Option 1 (One-shot token login, recommended):
-    docker compose --profile multica run --rm --entrypoint multica multica-edge \
+    ${compose} --profile multica run --rm --entrypoint multica multica-edge \\
       --profile container login --token
-    docker compose --profile multica run --rm --entrypoint multica multica-edge \
+    ${compose} --profile multica run --rm --entrypoint multica multica-edge \\
       --profile container workspace switch <workspace-slug>
-    docker compose --profile multica up -d multica-edge
+    ${compose} --profile multica up -d multica-edge
 
   Option 2 (Automated headless login via secret file):
     Mount your Personal Access Token file to /run/secrets/multica_pat (read-only),

@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # 将 ./data 下的持久化文件属主迁移为当前宿主机用户（仅限 Rootless Docker）。
 #
-# 适用场景：之前在 Rootless Docker 下以容器 UID 1000 运行过，./data 中的文件在宿主机上属于
-# subuid（如 100999），切换到 docker-compose.rootless.yml（容器 UID 0）后无法写入。
+# 适用场景：之前在 Rootless Docker 下以普通非 root 镜像（容器 UID 1000）运行过，./data 中的文件
+# 在宿主机上属于 subuid（如 100999），切换到 :rootless 镜像（容器 UID 0）后无法写入。
 #
 # 原理：在 Rootless Docker 中启动一个一次性容器，容器内 root（= 宿主机当前用户，具备 CAP_CHOWN）
 # 执行 chown -hR 0:0，使所有文件在宿主机上归属当前用户。
 #
 # 用法（先停止栈）：
-#   docker compose -f docker-compose.yml -f docker-compose.rootless.yml down
+#   docker compose -f docker-compose.rootless.yml down
 #   ./scripts/rootless-fix-data-ownership.sh [data-dir]
 set -euo pipefail
 

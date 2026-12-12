@@ -4,19 +4,10 @@ FROM ${BASE_IMAGE}
 
 LABEL org.opencontainers.image.title="Multica Edge Runtime"
 
-# 底座镜像末尾已处于非 root (agent) 用户，直接以当前用户安装
+# 底座镜像末尾已切换至目标运行用户（rootful 为 agent，rootless 为 root），直接安装到 ${APP_HOME}
 RUN mkdir -p "${APP_HOME}/.multica" "${APP_HOME}/multica_workspaces_container" \
     && curl -fsSL https://raw.githubusercontent.com/multica-ai/multica/main/scripts/install.sh | bash \
     && multica version
-
-# 仅修复缺少 other 读/执行位的条目（Rootless UID 0 兼容），避免递归 chmod 触发 overlay copy-up 导致镜像膨胀
-RUN find "${APP_HOME}/.local" \
-        \( -type d ! -perm -o=rx \) -o \
-        \( -type f ! -perm -o=r \) -o \
-        \( -type f -perm -u=x ! -perm -o=x \) \
-        | tee /tmp/perm-fix.list | xargs -r -d '\n' chmod a+rX \
-    && echo "Multica permission fixes applied to $(wc -l < /tmp/perm-fix.list) entries" \
-    && rm -f /tmp/perm-fix.list
 
 COPY --chmod=755 entrypoint-multica.sh /usr/local/bin/entrypoint-multica.sh
 
