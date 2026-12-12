@@ -45,6 +45,13 @@ rc_compose() {
     docker compose -f docker-compose.rootless.yml "$@"
 }
 
+# `docker compose run` may print build/progress lines (e.g. "#22 DONE 0.0s") to stdout before the
+# container output, so never parse values with `tail -n 1`. Emit `VAL=<value>` inside the container
+# and extract it with this helper instead (empty values stay distinguishable from noise).
+extract_val() {
+    tr -d '\r' | sed -n 's/^VAL=//p' | tail -n 1
+}
+
 cleanup() {
     local exit_code=$?
     set +e
@@ -184,8 +191,8 @@ POST_MIGRATE_OUT="$(rc_compose run --rm --no-deps -T agent sh -c '
     test "$(readlink "${HOME}/.codex/packages")" = "/root/.local/share/codex/packages"
 ' 2>&1)"
 # Legacy absolute /home/agent/... references must still resolve inside the :rootless multica image
-LEGACY_PATH_OUT="$(rc_compose --profile multica run --rm --no-deps -T --entrypoint cat multica-edge \
-    /root/.multica/legacy-ws-link/marker.txt 2>&1 | tr -d '\r' | tail -n 1 || true)"
+LEGACY_PATH_OUT="$(rc_compose --profile multica run --rm --no-deps -T --entrypoint sh multica-edge \
+    -c 'echo "VAL=$(cat /root/.multica/legacy-ws-link/marker.txt 2>&1)"' 2>/dev/null | extract_val || true)"
 test "${LEGACY_PATH_OUT}" = "legacy-ws-ok" \
     || fail "Legacy /home/agent absolute path did not resolve via the /home/agent -> /root compat symlink (got '${LEGACY_PATH_OUT}')"
 rm -rf data/state/multica/legacy-ws-link data/state/multica-workspaces/legacy-ws
@@ -313,7 +320,11 @@ claude_run() {
 check_claude_root_mode() {
     local svc="$1"
     local out_default autoupd
-    autoupd="$(claude_run "${svc}" -- sh -c 'printf "%s" "${DISABLE_AUTOUPDATER:-}"' 2>/dev/null | tr -d '\r' | tail -n 1 || true)"
+    local autoupd_raw
+    autoupd_raw="$(claude_run "${svc}" -- sh -c 'echo "VAL=${DISABLE_AUTOUPDATER:-}"' 2>/dev/null | tr -d '\r' || true)"
+    printf '%s\n' "${autoupd_raw}" | grep -q '^VAL=' \
+        || { echo "${autoupd_raw}"; fail "${svc}: could not read DISABLE_AUTOUPDATER from container"; }
+    autoupd="$(printf '%s\n' "${autoupd_raw}" | extract_val)"
     test -z "${autoupd}" || fail "${svc}: DISABLE_AUTOUPDATER should not be forced in :rootless (got '${autoupd}')"
 
     out_default="$(claude_run "${svc}" -- sh -c 'timeout 60 claude -p ping --dangerously-skip-permissions </dev/null' 2>&1 || true)"
@@ -399,12 +410,12 @@ echo "[OK] Distroless moli fetch verified under Rootless Docker"
 # ==============================================================================
 log "Phase 4: Multica Edge & Orca Server (:rootless) under Rootless Docker"
 
-MULTICA_PATH="$(rc_compose --profile multica run --rm --no-deps -T --entrypoint sh multica-edge -c 'command -v multica' | tr -d '\r' | tail -n 1)"
+MULTICA_PATH="$(rc_compose --profile multica run --rm --no-deps -T --entrypoint sh multica-edge -c 'echo "VAL=$(command -v multica)"' 2>/dev/null | extract_val || true)"
 test -n "${MULTICA_PATH}" || fail "multica binary not found in PATH"
 case "${MULTICA_PATH}" in
     /home/agent/*) fail "Expected multica outside /home/agent in :rootless image, got '${MULTICA_PATH}'" ;;
 esac
-MULTICA_OWNER="$(rc_compose --profile multica run --rm --no-deps -T --entrypoint sh multica-edge -c 'stat -c "%u:%g" "$(command -v multica)"' | tr -d '\r' | tail -n 1)"
+MULTICA_OWNER="$(rc_compose --profile multica run --rm --no-deps -T --entrypoint sh multica-edge -c 'echo "VAL=$(stat -c "%u:%g" "$(command -v multica)")"' 2>/dev/null | extract_val || true)"
 test "${MULTICA_OWNER}" = "0:0" || fail "Expected multica owned by 0:0 in :rootless image, got '${MULTICA_OWNER}' (${MULTICA_PATH})"
 rc_compose --profile multica run --rm -T --entrypoint multica multica-edge version
 
@@ -428,7 +439,7 @@ if printf '%s' "${MULTICA_OUT}" | grep -q "Refusing to start as UID 0"; then
 fi
 echo "[OK] multica-edge (:rootless) passed uid_map guard and printed login guidance under Rootless Docker"
 
-ORCA_DATA_PATH="$(rc_compose --profile orca run --rm --no-deps -T --entrypoint printenv orca-server ORCA_USER_DATA_PATH | tr -d '\r' | tail -n 1)"
+ORCA_DATA_PATH="$(rc_compose --profile orca run --rm --no-deps -T --entrypoint sh orca-server -c 'echo "VAL=${ORCA_USER_DATA_PATH:-}"' 2>/dev/null | extract_val || true)"
 test "${ORCA_DATA_PATH}" = "/root/.config/orca" \
     || fail "Expected ORCA_USER_DATA_PATH=/root/.config/orca in :rootless image, got '${ORCA_DATA_PATH}'"
 rc_compose --profile orca run --rm -T --entrypoint orca-ide orca-server --version
