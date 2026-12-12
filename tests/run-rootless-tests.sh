@@ -114,8 +114,9 @@ log "Phase 2: Create Data Dirs (no sudo) & Build All 4 Rootless Stack Images"
 
 mkdir -p data/workspace data/mise data/mise-cache \
     data/state/gemini data/state/claude data/state/codex data/state/goose \
-    data/state/pi data/state/agents data/state/multica \
+    data/state/pi data/state/agents data/state/ssh data/state/multica \
     data/state/multica-workspaces data/state/orca
+chmod 775 data/state/ssh
 
 rc_compose --profile multica --profile orca build
 echo "[OK] All 4 images built under Rootless Docker (:rootless-local + moli)"
@@ -140,6 +141,7 @@ ln -s /home/agent/.local/share/codex/packages data/state/codex/packages
 mkdir -p data/state/multica-workspaces/legacy-ws
 echo legacy-ws-ok > data/state/multica-workspaces/legacy-ws/marker.txt
 ln -s /home/agent/multica_workspaces_container/legacy-ws data/state/multica/legacy-ws-link
+echo "legacy-ssh-ok" > data/state/ssh/legacy_known_hosts
 docker run --rm --network none -v "${ROOT_DIR}/data:/data" busybox:1.37 chown -hR 1000:1000 /data
 LEGACY_OWNER="$(stat -c '%u' data/workspace)"
 [ "${LEGACY_OWNER}" != "${HOST_UID}" ] || fail "Legacy simulation failed: data/workspace still owned by host user"
@@ -188,6 +190,8 @@ POST_MIGRATE_OUT="$(rc_compose run --rm --no-deps -T agent sh -c '
     set -euo pipefail
     echo migrated >> /workspace/legacy.txt
     echo migrated >> "${HOME}/.gemini/legacy/state.txt"
+    test "$(stat -c "%a" "${HOME}/.ssh")" = "700"
+    test -f "${HOME}/.ssh/legacy_known_hosts"
     test "$(readlink "${HOME}/.codex/packages")" = "/root/.local/share/codex/packages"
 ' 2>&1)"
 # Legacy absolute /home/agent/... references must still resolve inside the :rootless multica image
@@ -195,7 +199,7 @@ LEGACY_PATH_OUT="$(rc_compose --profile multica run --rm --no-deps -T --entrypoi
     -c 'echo "VAL=$(cat /root/.multica/legacy-ws-link/marker.txt 2>&1)"' 2>/dev/null | extract_val || true)"
 test "${LEGACY_PATH_OUT}" = "legacy-ws-ok" \
     || fail "Legacy /home/agent absolute path did not resolve via the /home/agent -> /root compat symlink (got '${LEGACY_PATH_OUT}')"
-rm -rf data/state/multica/legacy-ws-link data/state/multica-workspaces/legacy-ws
+rm -rf data/state/multica/legacy-ws-link data/state/multica-workspaces/legacy-ws data/state/ssh/legacy_known_hosts
 echo "${POST_MIGRATE_OUT}"
 if printf '%s' "${POST_MIGRATE_OUT}" | grep -q "\[agent-sandbox\] WARN"; then
     fail "Warnings still printed after migration"
@@ -386,6 +390,84 @@ rm -f data/workspace/from-container.txt data/workspace/from-host.txt
 rm -rf data/workspace/.git
 echo "[OK] Bidirectional host <-> container file read/write/git/delete succeeded with identical ownership (${HOST_UID}:${HOST_GID})"
 
+# Verify ~/.ssh persistence, host-user ownership, automatic permission tightening, :ro mount silence,
+# and Git native identity env vars under Rootless Docker
+rc_compose exec -T agent sh -c '
+    set -euo pipefail
+    test "$(stat -c "%a" /root/.ssh)" = "700"
+    ssh-keygen -q -t ed25519 -N "" -f /root/.ssh/rootless_test_key
+    printf "Host ci-rootless\n  User git\n  IdentityFile ~/.ssh/rootless_test_key\n" > /root/.ssh/config
+    echo "ci-rootless ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest" > /root/.ssh/known_hosts
+    chmod 775 /root/.ssh
+    chmod 664 /root/.ssh/config
+    chmod 644 /root/.ssh/rootless_test_key /root/.ssh/rootless_test_key.pub /root/.ssh/known_hosts
+'
+OWNER_SSH="$(stat -c '%u:%g' data/state/ssh/rootless_test_key)"
+test "${OWNER_SSH}" = "${HOST_UID}:${HOST_GID}" \
+    || fail "Container-created SSH key owner ${OWNER_SSH} != host user ${HOST_UID}:${HOST_GID}"
+
+rc_compose up -d --force-recreate --no-deps agent
+RC_AGENT_READY=false
+for _ in $(seq 1 30); do
+    if rc_compose exec -T agent pgrep -x sleep >/dev/null 2>&1; then
+        RC_AGENT_READY=true
+        break
+    fi
+    sleep 1
+done
+test "${RC_AGENT_READY}" = "true" || fail "Recreated rootless agent did not finish entrypoint within 30s"
+RC_AGENT_LOGS="$(docker logs agent-workstation 2>&1 || true)"
+if printf '%s' "${RC_AGENT_LOGS}" | grep -q "\[agent-sandbox\] WARN"; then
+    echo "${RC_AGENT_LOGS}"
+    fail "Recreated rootless agent must not emit [agent-sandbox] WARN messages"
+fi
+rc_compose exec -T agent sh -c '
+    set -euo pipefail
+    test "$(stat -c "%a" /root/.ssh)" = "700"
+    test "$(stat -c "%a" /root/.ssh/config)" = "644"
+    test "$(stat -c "%a" /root/.ssh/rootless_test_key)" = "600"
+    test "$(stat -c "%a" /root/.ssh/rootless_test_key.pub)" = "644"
+    test "$(stat -c "%a" /root/.ssh/known_hosts)" = "644"
+    test -f /home/agent/.ssh/rootless_test_key.pub
+    ssh -G ci-rootless | grep -qx "user git"
+'
+RC_SSH_RO_OUT="$(docker run --rm --network none \
+    -v "${ROOT_DIR}/data/state/ssh:/root/.ssh:ro" \
+    agent-workstation:rootless-local true 2>&1)"
+if printf '%s' "${RC_SSH_RO_OUT}" | grep -q "\[agent-sandbox\] WARN"; then
+    echo "${RC_SSH_RO_OUT}"
+    fail "Read-only /root/.ssh:ro mount must not emit [agent-sandbox] WARN messages under Rootless Docker"
+fi
+echo "[OK] Rootless ~/.ssh persistence, host ownership, permission tightening, and :ro mount verified"
+
+RC_GIT_ENV_OUT="$(rc_compose run --rm --no-deps -T \
+    -e GIT_AUTHOR_NAME="Rootless Bot" \
+    -e GIT_AUTHOR_EMAIL="rootless-bot@example.com" \
+    -e GIT_COMMITTER_NAME="Rootless Bot" \
+    -e GIT_COMMITTER_EMAIL="rootless-bot@example.com" \
+    agent sh -c '
+        set -euo pipefail
+        tmpd="$(mktemp -d)"
+        trap "rm -rf \"${tmpd}\"" EXIT
+        git -C "${tmpd}" init -q
+        echo hi > "${tmpd}/file.txt"
+        git -C "${tmpd}" add file.txt
+        git -C "${tmpd}" commit -q -m "rootless env ident test"
+        test "$(git -C "${tmpd}" log -1 --format="%an <%ae> / %cn <%ce>")" = "Rootless Bot <rootless-bot@example.com> / Rootless Bot <rootless-bot@example.com>"
+    ' 2>&1)"
+if printf '%s' "${RC_GIT_ENV_OUT}" | grep -q "\[agent-sandbox\] WARN"; then
+    echo "${RC_GIT_ENV_OUT}"
+    fail "Valid GIT_AUTHOR_*/GIT_COMMITTER_* must not emit [agent-sandbox] WARN under Rootless Docker"
+fi
+RC_GIT_EMPTY_WARN="$(rc_compose run --rm --no-deps -T -e GIT_AUTHOR_NAME="" agent true 2>&1)"
+printf '%s' "${RC_GIT_EMPTY_WARN}" | grep -q "Empty Git identity env var(s) detected: GIT_AUTHOR_NAME" \
+    || { echo "${RC_GIT_EMPTY_WARN}"; fail "Empty GIT_AUTHOR_NAME did not trigger expected warning under Rootless Docker"; }
+RC_GIT_PARTIAL_WARN="$(rc_compose run --rm --no-deps -T \
+    -e GIT_AUTHOR_NAME="Rootless Bot" -e GIT_AUTHOR_EMAIL="rootless-bot@example.com" agent true 2>&1)"
+printf '%s' "${RC_GIT_PARTIAL_WARN}" | grep -q "Incomplete Git identity env vars" \
+    || { echo "${RC_GIT_PARTIAL_WARN}"; fail "Partial GIT_AUTHOR_* did not trigger expected warning under Rootless Docker"; }
+echo "[OK] Rootless Git native identity env vars and misconfiguration warnings verified"
+
 # Verify Distroless moli fetch under Rootless Docker
 MAIN_NET="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' moli-browser | xargs)"
 docker run -d --name "${FIXTURE_CONTAINER}" --network "${MAIN_NET}" \
@@ -441,6 +523,8 @@ esac
 MULTICA_OWNER="$(rc_compose --profile multica run --rm --no-deps -T --entrypoint sh multica-edge -c 'echo "VAL=$(stat -c "%u:%g" "$(command -v multica)")"' 2>/dev/null | extract_val || true)"
 test "${MULTICA_OWNER}" = "0:0" || fail "Expected multica owned by 0:0 in :rootless image, got '${MULTICA_OWNER}' (${MULTICA_PATH})"
 rc_compose --profile multica run --rm -T --entrypoint multica multica-edge version
+rc_compose --profile multica run --rm --no-deps -T --entrypoint sh multica-edge -c 'test -f /root/.ssh/rootless_test_key.pub'
+echo "[OK] multica-edge (:rootless) shares persisted ./data/state/ssh"
 
 set +e
 # NOTE: `timeout` cannot execute shell functions (rc_compose), so call the docker binary directly
@@ -466,6 +550,9 @@ ORCA_DATA_PATH="$(rc_compose --profile orca run --rm --no-deps -T --entrypoint s
 test "${ORCA_DATA_PATH}" = "/root/.config/orca" \
     || fail "Expected ORCA_USER_DATA_PATH=/root/.config/orca in :rootless image, got '${ORCA_DATA_PATH}'"
 rc_compose --profile orca run --rm -T --entrypoint orca-ide orca-server --version
+rc_compose --profile orca run --rm --no-deps -T --entrypoint sh orca-server -c 'test -f /root/.ssh/rootless_test_key.pub'
+echo "[OK] orca-server (:rootless) shares persisted ./data/state/ssh"
+rm -f data/state/ssh/rootless_test_key data/state/ssh/rootless_test_key.pub data/state/ssh/config data/state/ssh/known_hosts
 rc_compose --profile orca up -d orca-server
 ORCA_READY=false
 for _ in $(seq 1 30); do

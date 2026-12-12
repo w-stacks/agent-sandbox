@@ -26,7 +26,7 @@
 | `INSTALL_PI` | Pi (`earendil-works/pi`，隔离私有 Node 24) | `pi` | `./data/state/pi` |
 | `INSTALL_BUILD_TOOLS` | 可选 C/C++ 编译工具链 (`build-essential`) | — | — |
 
-> **其他持久化目录：** 全局共享 Agent Skills（`npx skills -g`）持久化于 `./data/state/agents`；`multica-edge` 使用 `./data/state/multica` 与 `./data/state/multica-workspaces`；`orca-server` 使用 `./data/state/orca`。
+> **其他持久化目录：** 全局共享 Agent Skills（`npx skills -g`）持久化于 `./data/state/agents`；沙箱隔离的 SSH 密钥、`config` 与 `known_hosts` 持久化于 `./data/state/ssh`（`agent`、`multica-edge`、`orca-server` 共用）；`multica-edge` 使用 `./data/state/multica` 与 `./data/state/multica-workspaces`；`orca-server` 使用 `./data/state/orca`。
 
 ---
 
@@ -40,12 +40,13 @@ cp .env.example .env
 # 预先创建宿主机目录并对齐属主至 PUID:PGID（默认 1000:1000）
 # （仅适用于普通 Rootful Docker。Rootless Docker 请跳过 chown，参见下文「在 Rootless Docker 下运行」）
 mkdir -p data/workspace data/mise data/mise-cache \
-  data/state/{gemini,claude,codex,goose,pi,agents,multica,multica-workspaces,orca}
+  data/state/{gemini,claude,codex,goose,pi,agents,ssh,multica,multica-workspaces,orca}
 sudo chown -R 1000:1000 data
 ```
 
 编辑 `.env`：
 - 设置 `CUSTOM_HOSTNAME` 自定义容器主机名。
+- 可选：同时取消 `GIT_AUTHOR_NAME` / `GIT_AUTHOR_EMAIL` / `GIT_COMMITTER_NAME` / `GIT_COMMITTER_EMAIL` 四行注释以持久化 Git 提交身份（参见 [Git 提交身份与 SSH 密钥持久化](#3-git-提交身份与-ssh-密钥持久化)）。
 - 本地构建时可将 `PUID` / `PGID` 设为宿主机当前用户（`id -u` / `id -g`）；若拉取 GHCR 预构建镜像请保持 `1000:1000`。
 - 按宿主机资源适当调整 `AGENT_CPUS` / `AGENT_MEMORY` / `MOLI_CPUS` / `MOLI_MEMORY`。
 - **本地构建：** 保持所有 `*_IMAGE` 变量为注释状态（Rootful 默认 `*:local`，Rootless 默认 `*:rootless-local`），按需开启 `INSTALL_*` 开关。
@@ -96,7 +97,7 @@ curl -sf http://172.28.0.10:9222/json/version | jq .  # 验证内部 moli CDP �
 cp .env.example .env
 # 不要 sudo chown：目录必须保持属于你的宿主机用户
 mkdir -p data/workspace data/mise data/mise-cache \
-  data/state/{gemini,claude,codex,goose,pi,agents,multica,multica-workspaces,orca}
+  data/state/{gemini,claude,codex,goose,pi,agents,ssh,multica,multica-workspaces,orca}
 
 # 本地按需构建（使用 *:rootless-local 标签，无需叠加 docker-compose.yml）
 docker compose -f docker-compose.rootless.yml up -d --build
@@ -197,7 +198,56 @@ goose configure            # Goose CLI 模型提供商配置
 pi                         # Pi Coding Agent（进入会话后执行 /login）
 ```
 
-### 3. 运行 Multica 边缘运行时（子镜像）
+### 3. Git 提交身份与 SSH 密钥持久化
+
+#### 3.1 通过 `.env` 配置 Git 提交身份
+
+无需额外挂载 `~/.gitconfig`，只需在 `.env` 中**同时取消以下 4 个 Git 原生环境变量的注释**（通过 `env_file` 自动注入 `agent`、`multica-edge` 与 `orca-server`，更新镜像或重建容器后保持生效）：
+
+```dotenv
+GIT_AUTHOR_NAME=Your Name
+GIT_AUTHOR_EMAIL=you@example.com
+GIT_COMMITTER_NAME=Your Name
+GIT_COMMITTER_EMAIL=you@example.com
+```
+
+> **注意事项：**
+> - **4 个必须同时启用：** 仅设 `GIT_AUTHOR_*` 且容器内没有 `~/.gitconfig` 时，`git commit` 会报 `Committer identity unknown`。
+> - **不使用时保持 `#` 注释，切勿留空值：** 若写成 `GIT_AUTHOR_NAME=`（空字符串），Git 会报 `fatal: empty ident name` 导致无法提交。`entrypoint.sh` 启动时若检测到空串或仅配了一半，会打印非阻断 `[agent-sandbox] WARN` 告警。
+> - **优先级说明：** Git 原生环境变量会覆盖单仓库 `.git/config` 中的 `user.name` 与 `user.email`。
+
+#### 3.2 沙箱隔离的 `.ssh` 持久化（默认方案）
+
+`./data/state/ssh` 默认挂载到 `agent`、`multica-edge`、`orca-server` 的 `~/.ssh`（Rootful 为 `/home/agent/.ssh`，Rootless 为 `/root/.ssh`）。容器内通过 `ssh-keygen` 生成的密钥、`~/.ssh/config` 与 `known_hosts` 均会在更新镜像和重建容器后保留，同时与宿主机个人私钥隔离。
+
+容器启动时，`entrypoint.sh` 会检查挂载目录属主，并对可写的 `~/.ssh` 自动收敛权限以满足 OpenSSH 严格校验（目录设为 `700`、`~/.ssh/config` 去除组/其他写权限、首行匹配 `-----BEGIN *PRIVATE KEY-----` 的私钥文件收紧为 `600`，不改动 `.pub` 公钥与 `known_hosts`）；显式 `:ro` 只读挂载会被自动跳过，不会产生误告警。
+
+#### 3.3 可选：通过 `docker-compose.override.yml` 复用宿主机 `~/.ssh` 或 `~/.gitconfig`
+
+如果明确希望将宿主机的 `~/.ssh` 或 `~/.gitconfig` 共享给容器（需注意安全取舍：容器内 Agent 将可读取挂载进去的宿主机密钥），可新建 `docker-compose.override.yml`：
+
+```yaml
+# Rootful 示例（Rootless 请把容器内路径中的 /home/agent 替换为 /root）
+services:
+  agent:
+    volumes:
+      - ${HOME}/.ssh:/home/agent/.ssh:ro
+      - ${HOME}/.gitconfig:/home/agent/.gitconfig:ro
+  multica-edge:
+    volumes:
+      - ${HOME}/.ssh:/home/agent/.ssh:ro
+      - ${HOME}/.gitconfig:/home/agent/.gitconfig:ro
+  orca-server:
+    volumes:
+      - ${HOME}/.ssh:/home/agent/.ssh:ro
+      - ${HOME}/.gitconfig:/home/agent/.gitconfig:ro
+```
+
+- **只读挂载（`:ro`）限制：** 只读挂载时，`ssh` 无法向 `known_hosts` 追加新主机指纹，`git config --global` 也无法写入 `~/.gitconfig`。`entrypoint.sh` 会通过 `/proc/self/mountinfo` 识别 `:ro` 挂载并跳过写探针与 `chmod`。
+- **Rootful UID 对齐：** OpenSSH 要求挂载的密钥与 `config` 对容器 `PUID:PGID`（预构建镜像默认 `1000:1000`）可读且权限严格（`700`/`600`）。若宿主机 UID 不是 `1000`，建议改用默认隔离的 `./data/state/ssh` 或本地以匹配 `PUID`/`PGID` 构建镜像。
+- **Rootless Docker：** 将容器路径中的 `/home/agent` 改为 `/root`（容器 UID `0` 直接映射到宿主机当前用户，宿主机 `700`/`600` 权限天然匹配），并在命令中显式传入 override 文件：`docker compose -f docker-compose.rootless.yml -f docker-compose.override.yml up -d`。
+
+### 4. 运行 Multica 边缘运行时（子镜像）
 
 1. 在 `.env` 中配置 `MULTICA_SERVER_URL` 与 `MULTICA_WORKSPACE_SLUG`。
 2. 构建或拉取镜像：
@@ -242,7 +292,7 @@ pi                         # Pi Coding Agent（进入会话后执行 /login）
 
 > **Rootless Docker：** 本节所有 `docker compose` 命令都要加上 `-f docker-compose.rootless.yml`（例如 `docker compose -f docker-compose.rootless.yml --profile multica run --rm --entrypoint multica multica-edge --profile container login --token`）。在 Rootless 守护进程上漏加会启动 UID `1000` 镜像，并以 subuid 属主把凭据写入 `./data/state/multica`。在 `:rootless` 镜像下，`entrypoint-multica.sh` 打印的登录指引已自动包含 `-f docker-compose.rootless.yml`。此外 Multica 会以 `bypassPermissions` 模式运行 Claude Code，而 Claude Code 在 UID `0` 下会拒绝该模式，请在 `.env` 中设置 `IS_SANDBOX=1`（参见 [Claude Code 在命名空间内 UID 0 下的行为](#5-claude-code-在命名空间内-uid-0-下的行为)）。
 
-### 4. 运行 Orca 远程服务端（子镜像）
+### 5. 运行 Orca 远程服务端（子镜像）
 
 1. 在 `.env` 中配置监听与配对参数（建议仅绑定 **Tailscale IP** 或 `127.0.0.1` 配合 SSH 隧道，严禁直接暴露公网）：
    ```dotenv
@@ -262,9 +312,9 @@ pi                         # Pi Coding Agent（进入会话后执行 /login）
    ```
 3. 将配对链接粘贴至 Orca Desktop（`Settings -> Remote Orca Servers -> Add server`）。
 
-### 5. 使用 `moli` 无头浏览器
+### 6. 使用 `moli` 无头浏览器
 
-#### 5.1 默认栈内网调试访问
+#### 6.1 默认栈内网调试访问
 
 默认栈内所有容器均通过 `$CDP_URL`（`http://172.28.0.10:9222`）访问 `moli` 的 CDP、WebDriver Classic 与 WebDriver BiDi 协议。使用固定内网 IP 可满足 `moli v1.1.28+` 的严格 `Host` 头校验，并确保 `webSocketDebuggerUrl` 可被同网段容器直接连接。
 
@@ -275,7 +325,7 @@ pi                         # Pi Coding Agent（进入会话后执行 /login）
 command: ["serve", "--host", "172.28.0.10", "--port", "9222", "--layout", "--resource"]
 ```
 
-#### 5.2 独立部署 `moli` 与独立网络（其他网络容器接入示例）
+#### 6.2 独立部署 `moli` 与独立网络（其他网络容器接入示例）
 
 可将 `moli` 作为独立 Compose 项目部署在专用桥接网络（`moli_net`，固定网段 `172.29.0.0/24`，固定 IP `172.29.0.10`），供其他项目容器按需接入，避免暴露 `agent_net`。完整可运行模板位于 [`examples/moli-standalone/`](./examples/moli-standalone/)。
 
@@ -331,7 +381,7 @@ networks:
     external: true
 ```
 
-#### 5.3 通过 `caddy-docker-proxy` 单独对外暴露与身份认证（DMZ 隔离模式）
+#### 6.3 通过 `caddy-docker-proxy` 单独对外暴露与身份认证（DMZ 隔离模式）
 
 **严禁**将内部 `moli` 容器接入外部反代网络。对外提供 CDP 服务时，应复用同一 `moli` 镜像部署独立的 `moli-public` 栈，且**仅接入**外部 `caddy_ext` 网络。完整可运行模板位于 [`examples/moli-public/`](./examples/moli-public/)。
 
@@ -422,11 +472,11 @@ echo "wss://moli.example.com${WS_PATH}?token=<your-token>"
 在推送至 `main`、`pull_request`、手动触发 `workflow_dispatch`，以及 `build-images.yml` **发布前门禁**阶段自动运行。工作流在 `linux/amd64` 上运行两个任务（都会以 `full` 预设构建全部 4 个镜像），关键结果同时写入各任务的 **Summary** 概览页。两个脚本都**仅限 CI 运行**（未设置 `CI=true` 时拒绝执行，因为它们会覆盖 `.env`、修改 `./data` 属主并执行 `docker compose down -v`）。
 
 **Rootful 任务** —— [`tests/run-functional-tests.sh`](./tests/run-functional-tests.sh) 验证：
-- Shell/Python 语法、Compose 配置校验（`docker-compose.yml`、独立 `docker-compose.rootless.yml`、`examples/moli-standalone`、`examples/moli-public`）、防漂移检查（断言两套栈解析出的 `moli` 服务、`agent_net` 以及 agent 类服务的 `init`/`restart`/`cap_drop`/`security_opt`/`deploy`/`networks`/`depends_on` 完全一致）、Dockerfile Buildx 检查（覆盖 `RUNTIME_MODE=rootful` 与 `RUNTIME_MODE=rootless`）。
-- `agent` 容器：非 root `1000:1000`、`zsh`、`mise`、全部 5 个 Coding Agent CLI（`agy`、`claude`、`codex` 软链映射、`goose`、`pi` 私有 Node 24）、`agy` `settings.json` 自动初始化、不出现 `[agent-sandbox] WARN` 警告，以及 UID `1000` 不会触发 Claude Code 的 root 限制。
+- Shell/Python 语法、Compose 配置校验（`docker-compose.yml`、独立 `docker-compose.rootless.yml`、`examples/moli-standalone`、`examples/moli-public`）、防漂移检查（断言两套栈解析出的 `moli` 服务、`agent_net` 以及 agent 类服务的 `init`/`restart`/`cap_drop`/`security_opt`/`deploy`/`networks`/`depends_on` 完全一致）、两套栈全部 3 个 agent 服务均挂载 `./data/state/ssh` 校验、Dockerfile Buildx 检查（覆盖 `RUNTIME_MODE=rootful` 与 `RUNTIME_MODE=rootless`）。
+- `agent` 容器：非 root `1000:1000`、`zsh`、`mise`、全部 5 个 Coding Agent CLI（`agy`、`claude`、`codex` 软链映射、`goose`、`pi` 私有 Node 24）、`agy` `settings.json` 自动初始化、不出现 `[agent-sandbox] WARN` 警告、UID `1000` 不会触发 Claude Code 的 root 限制、`~/.ssh` 在 `--force-recreate` 后持久化与 OpenSSH 权限自动收敛（目录 `700`、`config` 去 `go-w`、PEM 私钥 `600` 且保留 `.pub`/`known_hosts` 原权限）及 `:ro` 挂载无误告警，以及 `GIT_AUTHOR_*`/`GIT_COMMITTER_*` 生效提交与空值/半配告警。
 - 内部 Distroless `moli`：UID `65532`/`nonroot`、不存在 `/bin/sh`、只读根文件系统且 `/tmp` 为 tmpfs、`/json/version`（`172.28.0.10:9222`）、`/status`，以及使用 `moli fetch` 渲染 `agent_net` 内的本地 HTTP 测试页面（不依赖外部站点）。
-- `multica-edge`：`docker compose run --entrypoint multica` 一次性命令执行、`auth status` 子命令存在性、未登录启动时打印登录指引（不包含 `docker-compose.rootless.yml`）并以非零退出码退出，以及对 `multica` 可执行文件中 Claude 权限参数的参考性扫描。
-- `orca-server`：`orca-ide --version` 及服务端启动与配对日志输出。
+- `multica-edge`：`docker compose run --entrypoint multica` 一次性命令执行、共享 `./data/state/ssh` 挂载、`auth status` 子命令存在性、未登录启动时打印登录指引（不包含 `docker-compose.rootless.yml`）并以非零退出码退出，以及对 `multica` 可执行文件中 Claude 权限参数的参考性扫描。
+- `orca-server`：`orca-ide --version`、共享 `./data/state/ssh` 挂载，以及服务端启动与配对日志输出。
 - 独立 `moli`：`examples/moli-standalone/` 独立 `moli_net` 网络与跨网络客户端容器访问（同样执行上述 Distroless 检查）。
 - 公网 `moli-public`：使用真实 `lucaslorentz/caddy-docker-proxy` 容器拉起 `examples/moli-public/`，校验只读根文件系统与仅挂载 `caddy_ext` 网络；实测无 Token / 错误 Bearer 或 Query Token 返回 `401`、合法 Token 携带 `Origin` 头返回 `403`、Bearer 与 Query Token 返回 `200`，以及经 Caddy 的 WebSocket 升级（`?token=` 返回 `101`、携带 `Origin` 返回 `403`、无 Token 返回 `401`）。
 - `--block-private-networks` 实际生效：[`tests/cdp_probe.py`](./tests/cdp_probe.py) 通过真实 CDP 导航（`Target.createTarget` → `Page.navigate` → `Runtime.evaluate`），分别控制未开启该参数的对照 `moli` 与经 Caddy 的 `moli-public`。对照组必须能渲染 RFC1918 测试页并访问 `169.254.169.254`（保证测试不会空跑）；`moli-public` 访问 RFC1918 测试页、自身回环 CDP 端点与云元数据地址必须全部失败。
@@ -434,11 +484,11 @@ echo "wss://moli.example.com${WS_PATH}?token=<your-token>"
 
 **Rootless 任务** —— 工作流先停止 Rootful 守护进程，把 cgroup v2 控制器委派给 runner 用户并开启 linger，用 `dockerd-rootless-setuptool.sh` 将 Rootless Docker 安装为 systemd 用户服务，然后针对独立 `docker-compose.rootless.yml`（`:rootless` 镜像）执行 [`tests/run-rootless-tests.sh`](./tests/run-rootless-tests.sh)，验证：
 - 当前守护进程报告 `name=rootless`。
-- 旧数据与软链迁移：复现属于 subuid 的旧数据及旧版 `/home/agent/.local/share/codex/packages` 软链，检查误用普通镜像和属主不一致两类警告，确认迁移前 UID `0` 无法写入旧文件，执行 `scripts/rootless-fix-data-ownership.sh` 后宿主机与容器都能在不使用 `sudo` 的情况下写入，且 `/root/.codex/packages` 自动更新指向 `/root/.local/share/codex/packages`，旧版 `/home/agent/multica_workspaces_container/...` 绝对路径软链仍可通过 `/home/agent -> /root` 兼容软链解析。
-- `/root` 原生可写与双向属主一致：`HOME=/root`、`/etc/passwd` 匹配 `:/root:/usr/bin/zsh`、`/home/agent` 为指向 `/root` 的软链、`/root` 与 `/root/.local/bin` 在 `cap_drop: [ALL]` 下归属 `0:0` 且可直接创建/执行自定义工具与写入 `/root/.local/share`、`/root/.config`，容器 ↔ 宿主机编辑/`git`/删除、`zsh` 启动无需 `ZSH_DISABLE_COMPFIX` 且无权限/compfix 警告、全部 5 个 Coding Agent CLI，以及 Distroless `moli` fetch。
+- 旧数据与软链迁移：复现属于 subuid 的旧数据（含 `./data/state/ssh`）及旧版 `/home/agent/.local/share/codex/packages` 软链，检查误用普通镜像和属主不一致两类警告，确认迁移前 UID `0` 无法写入旧文件，执行 `scripts/rootless-fix-data-ownership.sh` 后宿主机与容器都能在不使用 `sudo` 的情况下写入，且 `/root/.ssh` 自动收敛为 `700`、`/root/.codex/packages` 自动更新指向 `/root/.local/share/codex/packages`，旧版 `/home/agent/multica_workspaces_container/...` 绝对路径软链仍可通过 `/home/agent -> /root` 兼容软链解析。
+- `/root` 原生可写与双向属主一致：`HOME=/root`、`/etc/passwd` 匹配 `:/root:/usr/bin/zsh`、`/home/agent` 为指向 `/root` 的软链、`/root` 与 `/root/.local/bin` 在 `cap_drop: [ALL]` 下归属 `0:0` 且可直接创建/执行自定义工具与写入 `/root/.local/share`、`/root/.config`，容器 ↔ 宿主机编辑/`git`/删除、`/root/.ssh` 重建持久化与宿主机属主一致、权限自动收敛与 `:ro` 挂载无误告警、`GIT_AUTHOR_*`/`GIT_COMMITTER_*` 生效提交与误配置告警、`zsh` 启动无需 `ZSH_DISABLE_COMPFIX` 且无权限/compfix 警告、全部 5 个 Coding Agent CLI，以及 Distroless `moli` fetch。
 - `AGENT_MEMORY=4G` / `AGENT_CPUS=2.0` 实际生效（容器内 `memory.max` / `cpu.max`）。
 - `agent` 与 `multica-edge` 中的 Claude Code：不再强制 `DISABLE_AUTOUPDATER`、默认触发 root 限制、设置 `IS_SANDBOX=1` 后解除，以及入口脚本的 `NOTICE` 提示。
-- `multica-edge`（`:rootless`，归属 `0:0` 且不在 `/home/agent` 下）通过 `uid_map` 守卫并打印包含 `-f docker-compose.rootless.yml` 的登录指引；`orca-server`（`ORCA_USER_DATA_PATH=/root/.config/orca`）正常启动且其状态文件属于宿主机用户。
+- `multica-edge`（`:rootless`，归属 `0:0` 且不在 `/home/agent` 下，共享 `./data/state/ssh`）通过 `uid_map` 守卫并打印包含 `-f docker-compose.rootless.yml` 的登录指引；`orca-server`（`ORCA_USER_DATA_PATH=/root/.config/orca`，共享 `./data/state/ssh`）正常启动且其状态文件属于宿主机用户。
 
 ### 2. 自动定时与手动多架构构建（`.github/workflows/build-images.yml`）
 
@@ -470,5 +520,5 @@ echo "wss://moli.example.com${WS_PATH}?token=<your-token>"
 
 - **零特权基线：** 所有容器都启用 `no-new-privileges:true` 与 `cap_drop: [ALL]`。普通 Rootful Docker 下，`agent` / `multica-edge` / `orca-server` 以 UID `1000` 运行，`moli` 以 Distroless UID `65532` 运行；使用 `docker-compose.rootless.yml` 时，agent 类服务以命名空间内 UID `0`（即你的宿主机用户）运行，安全取舍见[在 Rootless Docker 下运行](#在-rootless-docker-下运行)。
 - **内部端口不暴露：** 严禁将内部 `moli` 的 `9222` 端口映射到宿主机；`orca-server` 仅应通过 Tailscale、WireGuard、可信内网或 SSH 隧道访问。
-- **最小化宿主机挂载：** 仅挂载专用的 `./data/workspace` 目录，切勿将宿主机 `$HOME` 或 `~/.ssh` 直接挂载进容器。
+- **最小化宿主机挂载：** 默认仅挂载专用的 `./data/workspace` 与 `./data/state/*`（含独立隔离的 `./data/state/ssh`），避免直接挂载宿主机 `$HOME` 或个人 `~/.ssh`，除非明确接受在 override 中向容器内 Agent 暴露宿主机密钥的安全取舍。
 - **及时提交代码：** Coding Agents 对 `/workspace` 拥有读写与命令执行权限，请保持工作区变更受 Git 跟踪。

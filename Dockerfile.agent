@@ -79,6 +79,8 @@ RUN groupadd -g "${PGID}" "${APP_USER}" \
         "${APP_HOME}/.claude" \
         "${APP_HOME}/.codex" \
         "${APP_HOME}/.pi" \
+        "${APP_HOME}/.ssh" \
+    && chmod 700 "${APP_HOME}/.ssh" \
     && chown -R "${PUID}:${PGID}" /workspace "${APP_HOME}"
 
 COPY --chown=${PUID}:${PGID} config/mise.toml "${APP_HOME}/.config/mise/config.toml"
@@ -114,6 +116,8 @@ RUN usermod -s /usr/bin/zsh root \
         "${APP_HOME}/.claude" \
         "${APP_HOME}/.codex" \
         "${APP_HOME}/.pi" \
+        "${APP_HOME}/.ssh" \
+    && chmod 700 "${APP_HOME}/.ssh" \
     # 兼容软链：旧数据（./data/state/*、./data/mise）中写死的 /home/agent/... 绝对路径
     # 在 rootless 镜像内解析到 /root/...（即实际挂载点），避免从 rootful 迁移后路径失效
     && mkdir -p /home \

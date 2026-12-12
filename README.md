@@ -26,7 +26,7 @@ The project follows a decoupled **4-image architecture ("Unified Agent Base + De
 | `INSTALL_PI` | Pi (`earendil-works/pi`, isolated Node 24) | `pi` | `./data/state/pi` |
 | `INSTALL_BUILD_TOOLS` | Optional C/C++ toolchain (`build-essential`) | — | — |
 
-> **Additional persistent directories:** Shared global agent skills (`npx skills -g`) persist in `./data/state/agents`; `multica-edge` uses `./data/state/multica` and `./data/state/multica-workspaces`; `orca-server` uses `./data/state/orca`.
+> **Additional persistent directories:** Shared global agent skills (`npx skills -g`) persist in `./data/state/agents`; sandbox-isolated SSH keys, `config`, and `known_hosts` persist in `./data/state/ssh` (shared across `agent`, `multica-edge`, and `orca-server`); `multica-edge` uses `./data/state/multica` and `./data/state/multica-workspaces`; `orca-server` uses `./data/state/orca`.
 
 ---
 
@@ -40,12 +40,13 @@ cp .env.example .env
 # Pre-create host directories and match ownership to PUID:PGID (default 1000:1000)
 # (Rootful Docker only. On Rootless Docker, skip the chown and see "Running on Rootless Docker" below.)
 mkdir -p data/workspace data/mise data/mise-cache \
-  data/state/{gemini,claude,codex,goose,pi,agents,multica,multica-workspaces,orca}
+  data/state/{gemini,claude,codex,goose,pi,agents,ssh,multica,multica-workspaces,orca}
 sudo chown -R 1000:1000 data
 ```
 
 Edit `.env`:
 - Set `CUSTOM_HOSTNAME` to customize the container OS hostname.
+- Optionally uncomment all four `GIT_AUTHOR_NAME` / `GIT_AUTHOR_EMAIL` / `GIT_COMMITTER_NAME` / `GIT_COMMITTER_EMAIL` variables to persist Git commit identity across image upgrades (see [Git Identity & SSH Keys](#3-git-identity--ssh-keys)).
 - Set `PUID` / `PGID` to match your host user (`id -u` / `id -g`) when building locally; keep `1000:1000` if pulling prebuilt GHCR images.
 - Adjust `AGENT_CPUS` / `AGENT_MEMORY` / `MOLI_CPUS` / `MOLI_MEMORY` if needed for your host capacity.
 - **Local builds:** Leave all `*_IMAGE` variables commented out (defaults to `*:local` for rootful, `*:rootless-local` for rootless), and toggle the `INSTALL_*` flags as needed.
@@ -96,7 +97,7 @@ To avoid permission conflicts between UID `0` (with `cap_drop: [ALL]`) and UID `
 cp .env.example .env
 # No sudo chown: the directories must stay owned by your host user
 mkdir -p data/workspace data/mise data/mise-cache \
-  data/state/{gemini,claude,codex,goose,pi,agents,multica,multica-workspaces,orca}
+  data/state/{gemini,claude,codex,goose,pi,agents,ssh,multica,multica-workspaces,orca}
 
 # Local on-demand build (uses *:rootless-local tags; no -f docker-compose.yml stacking needed)
 docker compose -f docker-compose.rootless.yml up -d --build
@@ -197,7 +198,56 @@ goose configure            # Goose CLI model provider setup
 pi                         # Pi Coding Agent (run /login inside the session)
 ```
 
-### 3. Running Multica Edge Runtime (Sub-image)
+### 3. Git Identity & SSH Keys
+
+#### 3.1 Git Author & Committer Identity via `.env`
+
+To keep Git commit author/committer identity across image upgrades and container recreations without mounting a separate global `.gitconfig` directory, uncomment **all four** native Git environment variables in `.env` (injected into `agent`, `multica-edge`, and `orca-server` via `env_file`):
+
+```dotenv
+GIT_AUTHOR_NAME=Your Name
+GIT_AUTHOR_EMAIL=you@example.com
+GIT_COMMITTER_NAME=Your Name
+GIT_COMMITTER_EMAIL=you@example.com
+```
+
+> **Important notes:**
+> - **Uncomment all four together:** Setting only `GIT_AUTHOR_*` without a `~/.gitconfig` causes `git commit` to fail with `Committer identity unknown`.
+> - **Never leave empty values:** When unused, keep these lines commented out with `#`. Setting `GIT_AUTHOR_NAME=` (empty string) causes `git commit` to fail with `fatal: empty ident name`. `entrypoint.sh` emits a non-fatal `[agent-sandbox] WARN` at startup if empty or incomplete variables are detected.
+> - **Precedence:** Git's native `GIT_AUTHOR_*` / `GIT_COMMITTER_*` environment variables override per-repository `.git/config` `user.name` and `user.email`.
+
+#### 3.2 Sandbox-Isolated `.ssh` Persistence (Default)
+
+`./data/state/ssh` is bind-mounted to `~/.ssh` (`/home/agent/.ssh` on rootful, `/root/.ssh` on rootless) across `agent`, `multica-edge`, and `orca-server`. Keys generated inside the container (`ssh-keygen`), `~/.ssh/config`, and `known_hosts` persist across image upgrades while staying isolated from your host's personal SSH keys.
+
+At container startup, `entrypoint.sh` checks ownership and automatically converges permissions on writable `~/.ssh` mounts for OpenSSH strict-mode compatibility (`chmod 700 ~/.ssh`, strips group/other write bits on `~/.ssh/config`, and tightens files whose first line matches `-----BEGIN *PRIVATE KEY-----` to `600`, leaving `.pub` and `known_hosts` untouched). Explicit `:ro` mounts are skipped without false warnings.
+
+#### 3.3 Optional: Reusing Host `~/.ssh` or `~/.gitconfig` via `docker-compose.override.yml`
+
+If you deliberately prefer sharing your host's `~/.ssh` or `~/.gitconfig` with the container (note the security trade-off: agents in the container will be able to read your mounted host keys), add a `docker-compose.override.yml`:
+
+```yaml
+# Rootful example (for Rootless, replace /home/agent with /root)
+services:
+  agent:
+    volumes:
+      - ${HOME}/.ssh:/home/agent/.ssh:ro
+      - ${HOME}/.gitconfig:/home/agent/.gitconfig:ro
+  multica-edge:
+    volumes:
+      - ${HOME}/.ssh:/home/agent/.ssh:ro
+      - ${HOME}/.gitconfig:/home/agent/.gitconfig:ro
+  orca-server:
+    volumes:
+      - ${HOME}/.ssh:/home/agent/.ssh:ro
+      - ${HOME}/.gitconfig:/home/agent/.gitconfig:ro
+```
+
+- **Read-only (`:ro`) caveats:** Mounting `:ro` prevents `ssh` from appending new hosts to `known_hosts` and prevents `git config --global` from writing to `~/.gitconfig`. `entrypoint.sh` detects `:ro` mounts in `/proc/self/mountinfo` and skips write probes and `chmod`.
+- **Rootful UID alignment:** OpenSSH requires mounted keys/`config` to be readable by container `PUID:PGID` (`1000:1000` for prebuilt images) with strict permissions (`700`/`600`). If your host UID differs from `1000`, use the default isolated `./data/state/ssh` or build locally with matching `PUID`/`PGID`.
+- **Rootless Docker:** Replace `/home/agent` with `/root` (container UID `0` maps directly to your host user, so host `700`/`600` permissions match natively) and pass the override file explicitly: `docker compose -f docker-compose.rootless.yml -f docker-compose.override.yml up -d`.
+
+### 4. Running Multica Edge Runtime (Sub-image)
 
 1. Configure `MULTICA_SERVER_URL` and `MULTICA_WORKSPACE_SLUG` in `.env`.
 2. Build or pull the image:
@@ -242,7 +292,7 @@ pi                         # Pi Coding Agent (run /login inside the session)
 
 > **Rootless Docker:** Prefix every `docker compose` command in this section with `-f docker-compose.rootless.yml` (e.g. `docker compose -f docker-compose.rootless.yml --profile multica run --rm --entrypoint multica multica-edge --profile container login --token`). Running the commands without it on a Rootless daemon starts the UID `1000` image and writes credentials into `./data/state/multica` as a subordinate UID. Under the `:rootless` image, the login guidance printed by `entrypoint-multica.sh` already includes `-f docker-compose.rootless.yml`. Multica also runs Claude Code with `bypassPermissions`, which Claude Code refuses as UID `0`, so set `IS_SANDBOX=1` in `.env` (see [Claude Code as namespaced UID 0](#5-claude-code-as-namespaced-uid-0)).
 
-### 4. Running Orca Remote Server (Sub-image)
+### 5. Running Orca Remote Server (Sub-image)
 
 1. Configure bind and pairing settings in `.env` (bind to a **Tailscale IP** or `127.0.0.1` over an SSH tunnel—never expose directly to the public internet):
    ```dotenv
@@ -262,9 +312,9 @@ pi                         # Pi Coding Agent (run /login inside the session)
    ```
 3. Paste the pairing link into Orca Desktop (`Settings -> Remote Orca Servers -> Add server`).
 
-### 5. Using `moli` Headless Browser
+### 6. Using `moli` Headless Browser
 
-#### 5.1 Built-in Internal Dev Access (Default Stack)
+#### 6.1 Built-in Internal Dev Access (Default Stack)
 
 All containers in the default stack reach `moli` via `$CDP_URL` (`http://172.28.0.10:9222`) for CDP, WebDriver Classic, and WebDriver BiDi. A fixed internal IP is used so `moli v1.1.28+` passes `Host` header validation and advertises a reachable `webSocketDebuggerUrl` across containers.
 
@@ -275,7 +325,7 @@ To enable full layout rendering and asset fetching (e.g. screenshots), update th
 command: ["serve", "--host", "172.28.0.10", "--port", "9222", "--layout", "--resource"]
 ```
 
-#### 5.2 Standalone `moli` Deployment & Dedicated Network (Cross-Project Container Access)
+#### 6.2 Standalone `moli` Deployment & Dedicated Network (Cross-Project Container Access)
 
 You can deploy `moli` as an independent Compose stack on its own dedicated bridge network (`moli_net`, fixed subnet `172.29.0.0/24`, fixed IP `172.29.0.10`) so containers from other Compose projects can share it without joining `agent_net`. Full runnable templates live in [`examples/moli-standalone/`](./examples/moli-standalone/).
 
@@ -331,7 +381,7 @@ networks:
     external: true
 ```
 
-#### 5.3 Public / External CDP Exposure via `caddy-docker-proxy` with Authentication (Isolated DMZ Pattern)
+#### 6.3 Public / External CDP Exposure via `caddy-docker-proxy` with Authentication (Isolated DMZ Pattern)
 
 Do **not** attach the internal `moli` container to a reverse-proxy network. Instead, deploy a separate `moli-public` Compose stack reusing the same `moli` image, attached **only** to your external `caddy_ext` network. Full runnable templates live in [`examples/moli-public/`](./examples/moli-public/).
 
@@ -422,11 +472,11 @@ echo "wss://moli.example.com${WS_PATH}?token=<your-token>"
 Triggered automatically on every `push` to `main`, `pull_request`, manual `workflow_dispatch`, and as a **pre-publish gate** in `build-images.yml`. It runs two jobs on `linux/amd64` (both build all 4 images with the `full` agent preset); key results are also written to each job's **Summary** page. Both scripts are **CI-only** (they refuse to run unless `CI=true`, because they overwrite `.env`, chown `./data`, and run `docker compose down -v`).
 
 **Rootful job** — [`tests/run-functional-tests.sh`](./tests/run-functional-tests.sh) verifies:
-- Shell/Python syntax, Compose config validation (`docker-compose.yml`, standalone `docker-compose.rootless.yml`, `examples/moli-standalone`, `examples/moli-public`), a drift guard asserting both stacks resolve to an identical `moli` service, `agent_net`, and agent runtime security settings (`init`, `restart`, `cap_drop`, `security_opt`, `deploy`, `networks`, `depends_on`), and Dockerfile Buildx checks (both `RUNTIME_MODE=rootful` and `RUNTIME_MODE=rootless`).
-- `agent` container: non-root `1000:1000`, `zsh`, `mise`, all 5 Coding Agent CLIs (`agy`, `claude`, `codex` symlink, `goose`, `pi` isolated Node 24), auto-generated `agy` `settings.json`, no `[agent-sandbox] WARN` messages, and Claude Code's root restriction not triggered for UID `1000`.
+- Shell/Python syntax, Compose config validation (`docker-compose.yml`, standalone `docker-compose.rootless.yml`, `examples/moli-standalone`, `examples/moli-public`), a drift guard asserting both stacks resolve to an identical `moli` service, `agent_net`, and agent runtime security settings (`init`, `restart`, `cap_drop`, `security_opt`, `deploy`, `networks`, `depends_on`), verification that all 3 agent services mount `./data/state/ssh` in both stacks, and Dockerfile Buildx checks (both `RUNTIME_MODE=rootful` and `RUNTIME_MODE=rootless`).
+- `agent` container: non-root `1000:1000`, `zsh`, `mise`, all 5 Coding Agent CLIs (`agy`, `claude`, `codex` symlink, `goose`, `pi` isolated Node 24), auto-generated `agy` `settings.json`, no `[agent-sandbox] WARN` messages, Claude Code's root restriction not triggered for UID `1000`, `~/.ssh` persistence across `--force-recreate` with automatic OpenSSH permission tightening (`700` dir, `go-w` on `config`, `600` on PEM private keys while keeping `.pub`/`known_hosts` intact) and silent `:ro` mount handling, plus `GIT_AUTHOR_*`/`GIT_COMMITTER_*` commits and empty/incomplete env warnings.
 - Internal Distroless `moli`: UID `65532`/`nonroot`, no `/bin/sh`, read-only rootfs with `/tmp` tmpfs, `/json/version` (`172.28.0.10:9222`), `/status`, and `moli fetch` rendering of a local HTTP fixture on `agent_net` (no external site dependency).
-- `multica-edge`: one-shot `docker compose run --entrypoint multica` CLI invocation, presence of the `auth status` subcommand, unauthenticated startup printing login guidance (without `docker-compose.rootless.yml`) with a non-zero exit, and an informational scan of the `multica` binary for Claude permission flags.
-- `orca-server`: `orca-ide --version` and live startup/pairing output.
+- `multica-edge`: one-shot `docker compose run --entrypoint multica` CLI invocation, shared `./data/state/ssh` mount, presence of the `auth status` subcommand, unauthenticated startup printing login guidance (without `docker-compose.rootless.yml`) with a non-zero exit, and an informational scan of the `multica` binary for Claude permission flags.
+- `orca-server`: `orca-ide --version`, shared `./data/state/ssh` mount, and live startup/pairing output.
 - Standalone `moli`: `examples/moli-standalone/` dedicated `moli_net` + cross-network client access (Distroless checks as above).
 - Public `moli-public`: `examples/moli-public/` behind a live `lucaslorentz/caddy-docker-proxy` instance verifying read-only rootfs, strict `caddy_ext`-only network isolation, HTTP `401` (missing/wrong Bearer or Query token), `403` (`Origin` header with a valid token), `200` (valid Bearer & Query tokens), and WebSocket upgrades through Caddy (`101` with `?token=`, `403` with `Origin`, `401` without token).
 - `--block-private-networks` enforcement: [`tests/cdp_probe.py`](./tests/cdp_probe.py) drives real CDP navigation (`Target.createTarget` → `Page.navigate` → `Runtime.evaluate`) against a control `moli` without the flag and against `moli-public` through Caddy. The control must render an RFC1918 fixture and reach `169.254.169.254` (so the check is never vacuous); `moli-public` must fail all of: RFC1918 fixture, its own loopback CDP endpoint, and the cloud metadata endpoint.
@@ -434,11 +484,11 @@ Triggered automatically on every `push` to `main`, `pull_request`, manual `workf
 
 **Rootless job** — the workflow stops the rootful daemon, delegates cgroup v2 controllers to the runner user, enables linger, installs Rootless Docker as a systemd user service with `dockerd-rootless-setuptool.sh`, and runs [`tests/run-rootless-tests.sh`](./tests/run-rootless-tests.sh) against standalone `docker-compose.rootless.yml` (`:rootless` images), which verifies:
 - The active daemon reports `name=rootless`.
-- Legacy data & symlink migration: reproduces subordinate-UID-owned data and a stale `/home/agent/.local/share/codex/packages` symlink, checks the rootful-image-on-rootless and ownership warnings, confirms UID `0` cannot write legacy files before migration, runs `scripts/rootless-fix-data-ownership.sh`, and confirms host and container can both write afterwards without `sudo` with `/root/.codex/packages` automatically repointed to `/root/.local/share/codex/packages` and a legacy absolute `/home/agent/multica_workspaces_container/...` symlink still resolving via the `/home/agent -> /root` compat symlink.
-- Native `/root` writeability & bidirectional ownership: `HOME=/root`, `/etc/passwd` matches `:/root:/usr/bin/zsh`, `/home/agent` is a symlink to `/root`, `/root` and `/root/.local/bin` are owned by `0:0` and writable under `cap_drop: [ALL]` (creating and executing custom tools under `/root/.local/bin` and writing under `/root/.local/share` & `/root/.config`), container ↔ host edit/`git`/delete, `zsh` startup without `ZSH_DISABLE_COMPFIX` or warnings, all 5 Coding Agent CLIs, and Distroless `moli` fetch.
+- Legacy data & symlink migration: reproduces subordinate-UID-owned data (including `./data/state/ssh`) and a stale `/home/agent/.local/share/codex/packages` symlink, checks the rootful-image-on-rootless and ownership warnings, confirms UID `0` cannot write legacy files before migration, runs `scripts/rootless-fix-data-ownership.sh`, and confirms host and container can both write afterwards without `sudo` with `/root/.ssh` tightened to `700`, `/root/.codex/packages` automatically repointed to `/root/.local/share/codex/packages`, and a legacy absolute `/home/agent/multica_workspaces_container/...` symlink still resolving via the `/home/agent -> /root` compat symlink.
+- Native `/root` writeability & bidirectional ownership: `HOME=/root`, `/etc/passwd` matches `:/root:/usr/bin/zsh`, `/home/agent` is a symlink to `/root`, `/root` and `/root/.local/bin` are owned by `0:0` and writable under `cap_drop: [ALL]` (creating and executing custom tools under `/root/.local/bin` and writing under `/root/.local/share` & `/root/.config`), container ↔ host edit/`git`/delete, `/root/.ssh` persistence across recreate with host-user ownership, automatic permission tightening and silent `:ro` mount handling, `GIT_AUTHOR_*`/`GIT_COMMITTER_*` commits and misconfiguration warnings, `zsh` startup without `ZSH_DISABLE_COMPFIX` or warnings, all 5 Coding Agent CLIs, and Distroless `moli` fetch.
 - `AGENT_MEMORY=4G` / `AGENT_CPUS=2.0` enforced (`memory.max` / `cpu.max` inside the container).
 - Claude Code in `agent` and `multica-edge`: `DISABLE_AUTOUPDATER` not forced, root restriction active by default, lifted with `IS_SANDBOX=1`, and the entrypoint `NOTICE`.
-- `multica-edge` (`:rootless`, owned by `0:0` outside `/home/agent`) passes the `uid_map` guard and prints login guidance that includes `-f docker-compose.rootless.yml`; `orca-server` (`ORCA_USER_DATA_PATH=/root/.config/orca`) starts and its state files are owned by the host user.
+- `multica-edge` (`:rootless`, owned by `0:0` outside `/home/agent`, sharing `./data/state/ssh`) passes the `uid_map` guard and prints login guidance that includes `-f docker-compose.rootless.yml`; `orca-server` (`ORCA_USER_DATA_PATH=/root/.config/orca`, sharing `./data/state/ssh`) starts and its state files are owned by the host user.
 
 ### 2. Automated & Manual Multi-Arch Builds (`.github/workflows/build-images.yml`)
 
@@ -470,5 +520,5 @@ Before publishing multi-architecture (`linux/amd64`, `linux/arm64`) images to GH
 
 - **Zero-Privilege Runtime:** All containers run with `no-new-privileges:true` and `cap_drop: [ALL]`. On rootful Docker, `agent` / `multica-edge` / `orca-server` run as UID `1000` and `moli` as Distroless UID `65532`. With `docker-compose.rootless.yml`, the agent services run as namespaced UID `0` (= your host user); see the security trade-off in [Running on Rootless Docker](#running-on-rootless-docker).
 - **Keep Internal Ports Private:** Never publish the internal `moli` port (`9222`) to the host; expose `orca-server` only over Tailscale, WireGuard, a trusted LAN, or an SSH tunnel.
-- **Minimal Host Mounts:** Mount only the dedicated `./data/workspace` folder—never bind-mount your host `$HOME` or `~/.ssh`.
+- **Minimal Host Mounts:** By default, mount only the dedicated `./data/workspace` and `./data/state/*` (including isolated `./data/state/ssh`) directories. Avoid bind-mounting your host `$HOME` or personal `~/.ssh` unless you deliberately accept exposing host keys to in-container agents via an opt-in override.
 - **Commit Early and Often:** Coding Agents have read/write access to `/workspace` and shell execution privileges; keep active work tracked in Git.
