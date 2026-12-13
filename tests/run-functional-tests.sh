@@ -544,7 +544,14 @@ assert_hardened_relay() {
             echo "epmd port 4369 is listening!" >&2
             exit 1
         fi
-    ' || fail "${container} failed non-root / no-COOKIE / no-epmd checks"
+        # 默认 RELEASE_DISTRIBUTION=none 下 CLI 子命令无需 releases/COOKIE 即可正常运行
+        /app/bin/paseo_relay version >/dev/null
+        # 分布式模式未显式提供 RELEASE_COOKIE 时必须 Fail-Closed 拒绝启动，防止回退静态共享 Cookie
+        if RELEASE_DISTRIBUTION=sname /app/bin/paseo_relay version >/dev/null 2>&1; then
+            echo "RELEASE_DISTRIBUTION=sname without RELEASE_COOKIE did not fail closed!" >&2
+            exit 1
+        fi
+    ' || fail "${container} failed non-root / no-COOKIE / no-epmd / cookie-guard checks"
     echo "[OK] ${container} hardened (uid=10001, read-only rootfs, /tmp tmpfs, no COOKIE, no epmd 4369)"
 }
 

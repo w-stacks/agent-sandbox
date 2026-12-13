@@ -33,9 +33,32 @@ RUN set -eux; \
     mix compile; \
     mix release; \
     # 严禁将构建期生成的 Erlang 分布式 COOKIE 留在公开镜像中；
-    # 同时在构建阶段预先收敛权限，避免运行阶段 COPY 后再 chmod -R 触发整目录 overlay copy-up 导致镜像体积翻倍
+    # Elixir 生成的 bin/paseo_relay 在 set -e 下会先 source releases/<vsn>/env.sh，
+    # 随后无条件执行 RELEASE_COOKIE="${RELEASE_COOKIE:-"$(cat "$RELEASE_ROOT/releases/COOKIE")"}"（即使 RELEASE_DISTRIBUTION=none）。
+    # 因此在 env.sh 末尾追加守卫：单节点（none）未设 COOKIE 时仅在内存生成一次性随机值；
+    # 若启用分布式（name/sname 或置空回退默认 sname）但未显式传入 RELEASE_COOKIE，则直接拒绝启动（Fail-Closed）。
     rm -f /src/_build/prod/rel/paseo_relay/releases/COOKIE; \
+    ENV_SH_COUNT=0; \
+    for env_sh in /src/_build/prod/rel/paseo_relay/releases/*/env.sh; do \
+        test -f "${env_sh}"; \
+        ENV_SH_COUNT=$((ENV_SH_COUNT + 1)); \
+        printf '%s\n' \
+            '' \
+            '# Ephemeral in-memory cookie for RELEASE_DISTRIBUTION=none; fail closed if distributed without RELEASE_COOKIE' \
+            'if [ "${RELEASE_DISTRIBUTION:-sname}" = "none" ]; then' \
+            '    if [ -z "${RELEASE_COOKIE:-}" ]; then' \
+            '        RELEASE_COOKIE="local_$(od -An -N16 -tx1 /dev/urandom | tr -cd 0-9a-f)"' \
+            '        export RELEASE_COOKIE' \
+            '    fi' \
+            'elif [ -z "${RELEASE_COOKIE:-}" ]; then' \
+            '    echo "[paseo-relay] ERROR: RELEASE_COOKIE must be explicitly set when RELEASE_DISTRIBUTION=${RELEASE_DISTRIBUTION:-sname}." >&2' \
+            '    exit 1' \
+            'fi' \
+            >> "${env_sh}"; \
+    done; \
+    test "${ENV_SH_COUNT}" -eq 1; \
     cp /src/RELAY_COMMIT /src/_build/prod/rel/paseo_relay/RELAY_COMMIT; \
+    # 在构建阶段预先收敛权限，避免运行阶段 COPY 后再 chmod -R 触发整目录 overlay copy-up 导致镜像体积翻倍
     chmod -R a+rX /src/_build/prod/rel/paseo_relay; \
     test ! -e /src/_build/prod/rel/paseo_relay/releases/COOKIE
 
@@ -68,8 +91,21 @@ ENV HOME=/tmp \
 
 USER 10001:10001
 
-# 在最终非 root 镜像内校验无 COOKIE 残留，且 BEAM、crypto 与单节点 syn 可正常启动
-RUN ["/app/bin/paseo_relay", "eval", "false = File.exists?(\"/app/releases/COOKIE\"); {:ok, _} = Application.ensure_all_started(:syn); 0 = :syn.local_registry_count(:paseo_relay_owners); IO.puts(:ok)"]
+# 在最终非 root 镜像内校验：
+# 1. 无 COOKIE 文件残留，且启用分布式模式（sname/name）但未显式提供 RELEASE_COOKIE 时必须拒绝启动（Fail-Closed）；
+# 2. 默认单节点模式（RELEASE_DISTRIBUTION=none）下 BEAM、crypto 与 syn 可正常以 nonode@nohost 启动（构建期启用 +JMsingle true 兼容 QEMU arm64）。
+RUN set -eux; \
+    test ! -e /app/releases/COOKIE; \
+    for dist_mode in sname name; do \
+        err_out="$(RELEASE_DISTRIBUTION="${dist_mode}" /app/bin/paseo_relay version 2>&1 || true)"; \
+        printf '%s\n' "${err_out}" | grep -q "RELEASE_COOKIE must be explicitly set"; \
+        if RELEASE_DISTRIBUTION="${dist_mode}" /app/bin/paseo_relay version >/dev/null 2>&1; then \
+            exit 1; \
+        fi; \
+    done; \
+    ERL_FLAGS="+JMsingle true" /app/bin/paseo_relay eval \
+        'false = File.exists?("/app/releases/COOKIE"); :"nonode@nohost" = Node.self(); {:ok, _} = Application.ensure_all_started(:syn); 0 = :syn.local_registry_count(:paseo_relay_owners); IO.puts(:ok)'; \
+    rm -rf /tmp/* /tmp/.[!.]* 2>/dev/null || true
 
 EXPOSE 4000
 
