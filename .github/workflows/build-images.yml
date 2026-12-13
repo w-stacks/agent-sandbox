@@ -5,7 +5,7 @@ on:
   schedule:
     - cron: "0 2 */2 * *"
 
-  # 手动触发：支持构建预设矩阵，或自定义勾选底座工具并按需派生 multica / orca 子镜像
+  # 手动触发：支持构建预设矩阵，或自定义勾选底座工具并按需派生 multica / orca / paseo 子镜像
   workflow_dispatch:
     inputs:
       mode:
@@ -16,7 +16,7 @@ on:
           - presets
           - custom
       build_rootless:
-        description: "[presets] 同步构建 :rootless 镜像变体（agent / multica / orca）"
+        description: "[presets] 同步构建 :rootless 镜像变体（agent / multica / orca / paseo）"
         type: boolean
         default: true
       runtime_mode:
@@ -44,6 +44,10 @@ on:
         default: true
       build_orca:
         description: "基于底座增量构建 orca 子镜像"
+        type: boolean
+        default: true
+      build_paseo:
+        description: "基于底座增量构建 paseo 子镜像"
         type: boolean
         default: true
       install_build_tools:
@@ -653,6 +657,141 @@ jobs:
         with:
           context: .
           file: ./Dockerfile.orca
+          platforms: linux/amd64,linux/arm64
+          push: true
+          pull: true
+          no-cache: ${{ github.event_name == 'schedule' || inputs.force_no_cache == true }}
+          build-args: |
+            BASE_IMAGE=${{ steps.meta.outputs.base_image }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+  # ============================================================================
+  # Stage 2C: Paseo Server 子镜像（Rootful 预设或 custom 底座）
+  # ============================================================================
+  build-paseo:
+    needs: [build-agent-presets, build-agent-custom]
+    if: |
+      always() && !cancelled() &&
+      (github.event_name == 'schedule' || inputs.build_paseo == true) &&
+      (
+        (needs.build-agent-presets.result == 'success' && needs.build-agent-custom.result == 'skipped') ||
+        (needs.build-agent-custom.result == 'success' && needs.build-agent-presets.result == 'skipped')
+      )
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve base image and target tags
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          MODE: ${{ inputs.mode }}
+          CUSTOM_TAG: ${{ inputs.custom_tag }}
+          REPO_RAW: ${{ github.repository }}
+          RUN_NUM: ${{ github.run_number }}
+        run: |
+          REPO=$(echo "${REPO_RAW}" | tr '[:upper:]' '[:lower:]')
+          BUILD_DATE=$(date -u +%Y%m%d)
+          if [ "${EVENT_NAME}" = "schedule" ] || [ "${MODE}" = "presets" ]; then
+            echo "base_image=${REGISTRY}/${REPO}/agent:full" >> "$GITHUB_OUTPUT"
+            {
+              echo "tags<<EOF"
+              echo "${REGISTRY}/${REPO}/paseo:latest"
+              echo "${REGISTRY}/${REPO}/paseo:${BUILD_DATE}-${RUN_NUM}"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          else
+            TAG="${CUSTOM_TAG:-custom}"
+            echo "base_image=${REGISTRY}/${REPO}/agent:${TAG}" >> "$GITHUB_OUTPUT"
+            {
+              echo "tags<<EOF"
+              echo "${REGISTRY}/${REPO}/paseo:${TAG}"
+              echo "${REGISTRY}/${REPO}/paseo:${TAG}-${BUILD_DATE}-${RUN_NUM}"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and push paseo
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile.paseo
+          platforms: linux/amd64,linux/arm64
+          push: true
+          pull: true
+          no-cache: ${{ github.event_name == 'schedule' || inputs.force_no_cache == true }}
+          build-args: |
+            BASE_IMAGE=${{ steps.meta.outputs.base_image }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+  # ============================================================================
+  # Stage 2C-Rootless: Paseo Server 子镜像（继承 agent:full-rootless）
+  # ============================================================================
+  build-paseo-rootless:
+    needs: [build-agent-presets-rootless]
+    if: |
+      always() && !cancelled() &&
+      needs.build-agent-presets-rootless.result == 'success' &&
+      (github.event_name == 'schedule' || (inputs.mode == 'presets' && inputs.build_rootless == true && inputs.build_paseo == true))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve base image and target tags
+        id: meta
+        env:
+          REPO_RAW: ${{ github.repository }}
+          RUN_NUM: ${{ github.run_number }}
+        run: |
+          REPO=$(echo "${REPO_RAW}" | tr '[:upper:]' '[:lower:]')
+          BUILD_DATE=$(date -u +%Y%m%d)
+          echo "base_image=${REGISTRY}/${REPO}/agent:full-rootless" >> "$GITHUB_OUTPUT"
+          {
+            echo "tags<<EOF"
+            echo "${REGISTRY}/${REPO}/paseo:rootless"
+            echo "${REGISTRY}/${REPO}/paseo:rootless-${BUILD_DATE}-${RUN_NUM}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push paseo (rootless)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile.paseo
           platforms: linux/amd64,linux/arm64
           push: true
           pull: true
