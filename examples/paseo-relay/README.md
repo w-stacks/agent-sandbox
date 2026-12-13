@@ -9,7 +9,10 @@ Deploys `paseo-relay` as an isolated public-facing DMZ service behind `caddy-doc
   - `0_handle` blocks `/metrics` (`HTTP 403`) so BEAM/session telemetry is not exposed publicly.
   - `1_handle` proxies `/ws`, `/health`, `/ready`, etc., and strips client-supplied `x-paseo-rerouted` and `x-reroute-target` headers to prevent route-spoofing.
   - `Origin` headers are **not** blocked because Paseo browser clients legitimately send `Origin` when connecting to the relay (payloads are E2EE and there is no cookie-based session auth).
-- **Single-node non-distributed baseline:** Runs as non-root UID `10001` with `read_only: true`, `/tmp` `tmpfs`, `cap_drop: [ALL]`, `no-new-privileges:true`, `RELEASE_DISTRIBUTION=none` (no `epmd`/port `4369`), and no `COOKIE` file in the image.
+- **Single-node non-distributed runtime hardening:** Uses the upstream official `ghcr.io/getpaseo/paseo-relay:latest` image (currently `linux/amd64` only, based on `debian:bookworm-slim`) and hardens it in Compose with `user: "10001:10001"`, `read_only: true`, `/tmp` `tmpfs`, `HOME=/tmp`, `RELEASE_TMP=/tmp`, `ERL_CRASH_DUMP=/dev/null`, `cap_drop: [ALL]`, `no-new-privileges:true`, and `RELEASE_DISTRIBUTION=none` (disabling `epmd` on port `4369`).
+  - For production deployments, pin `PASEO_RELAY_IMAGE` to an immutable `@sha256:<digest>` or `:sha-<commit>`.
+  - The official image ships a world-readable `/app/releases/COOKIE` (unused while `RELEASE_DISTRIBUTION=none`); if you ever enable multi-node clustering (`RELEASE_DISTRIBUTION=name|sname`), you **must** set a high-entropy `RELEASE_COOKIE`.
+  - On ARM64 hosts running under QEMU/Rosetta emulation, set `ERL_FLAGS="+JMsingle true"` to avoid OTP 29 JIT dual-mapping segfaults.
 
 ## Quick Start
 

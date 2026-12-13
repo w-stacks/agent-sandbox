@@ -6,16 +6,16 @@ A non-root containerized AI Coding Agent workstation built on **Debian 13 (`trix
 
 ## Architecture Overview
 
-The project follows a decoupled **6-image architecture ("Unified Agent Base + Dedicated Orchestrator Sub-images + Standalone Browser & Relay")**:
+The project follows a decoupled **5-image self-built architecture ("Unified Agent Base + Dedicated Orchestrator Sub-images + Standalone Browser")**, paired with the official upstream [`ghcr.io/getpaseo/paseo-relay`](https://github.com/getpaseo/paseo-relay) image:
 
-| Compose Service | Dockerfile | Inherits From | Description | Activation |
+| Compose Service | Source / Dockerfile | Base Image | Description | Activation |
 | :--- | :--- | :--- | :--- | :--- |
 | `agent` | `Dockerfile.agent` | `debian:trixie-slim` | Interactive `zsh` workstation with `mise` and opt-in Coding Agents | Default |
 | `multica-edge` | `Dockerfile.multica` | `agent` | Runs the Multica edge daemon in the foreground as PID 1 | `--profile multica` |
 | `orca-server` | `Dockerfile.orca` | `agent` | Runs `orca-ide serve` in headless remote server mode | `--profile orca` |
 | `paseo-server` | `Dockerfile.paseo` | `agent` | Runs the Paseo daemon & bundled Web UI (`0.0.0.0:6767`) with an isolated Node 24 runtime | `--profile paseo` |
 | `moli` | `Dockerfile.moli` | `gcr.io/distroless/cc-debian13:nonroot` | Private Rust CDP / WebDriver browser on Google Distroless (UID `65532`, no shell / package manager, read-only rootfs, internal fixed IP `http://172.28.0.10:9222`) | Starts automatically |
-| `paseo-relay` | `Dockerfile.paseo-relay` | `debian:trixie-slim` | Standalone Elixir/OTP E2EE WebSocket relay (UID `10001`, non-distributed, read-only rootfs, isolated `paseo_relay_net`) | `--profile paseo-relay` |
+| `paseo-relay` | Official `ghcr.io/getpaseo/paseo-relay:latest` | `debian:bookworm-slim` (`linux/amd64` only) | Upstream Elixir/OTP E2EE WebSocket relay, hardened at Compose runtime (UID `10001`, `RELEASE_DISTRIBUTION=none`, read-only rootfs, isolated `paseo_relay_net`) | `--profile paseo-relay` |
 
 ### Base Image Build Switches (`Dockerfile.agent`)
 
@@ -52,7 +52,7 @@ Edit `.env`:
 - Set `PUID` / `PGID` to match your host user (`id -u` / `id -g`) when building locally; keep `1000:1000` if pulling prebuilt GHCR images.
 - Adjust `AGENT_CPUS` / `AGENT_MEMORY` / `MOLI_CPUS` / `MOLI_MEMORY` / `PASEO_RELAY_CPUS` / `PASEO_RELAY_MEMORY` if needed for your host capacity.
 - **Local builds:** Leave all `*_IMAGE` variables commented out (defaults to `*:local` for rootful, `*:rootless-local` for rootless), and toggle the `INSTALL_*` flags as needed.
-- **Prebuilt GHCR images:** Uncomment the `*_IMAGE` variables (`AGENT_IMAGE` / `MULTICA_IMAGE` / `ORCA_IMAGE` / `PASEO_IMAGE` for rootful, or `AGENT_ROOTLESS_IMAGE` / `MULTICA_ROOTLESS_IMAGE` / `ORCA_ROOTLESS_IMAGE` / `PASEO_ROOTLESS_IMAGE` for rootless, plus shared `MOLI_IMAGE` and `PASEO_RELAY_IMAGE`) and point them to your `ghcr.io/<owner>/<repo>/...` tags.
+- **Prebuilt GHCR images:** Uncomment the `*_IMAGE` variables (`AGENT_IMAGE` / `MULTICA_IMAGE` / `ORCA_IMAGE` / `PASEO_IMAGE` for rootful, or `AGENT_ROOTLESS_IMAGE` / `MULTICA_ROOTLESS_IMAGE` / `ORCA_ROOTLESS_IMAGE` / `PASEO_ROOTLESS_IMAGE` for rootless, plus shared `MOLI_IMAGE`) and point them to your `ghcr.io/<owner>/<repo>/...` tags. `paseo-relay` always pulls upstream `ghcr.io/getpaseo/paseo-relay:latest` by default (pin `PASEO_RELAY_IMAGE` to `@sha256:<digest>` for production).
 
 ### 2. Start the Default Workstation
 
@@ -109,10 +109,10 @@ docker compose -f docker-compose.rootless.yml exec agent zsh
 docker compose -f docker-compose.rootless.yml --profile multica up -d --build
 docker compose -f docker-compose.rootless.yml --profile orca up -d --build
 docker compose -f docker-compose.rootless.yml --profile paseo up -d --build
-docker compose -f docker-compose.rootless.yml --profile paseo-relay up -d --build
+docker compose -f docker-compose.rootless.yml --profile paseo-relay up -d
 ```
 
-To pull prebuilt GHCR `:rootless` images instead of building locally, uncomment `AGENT_ROOTLESS_IMAGE`, `MULTICA_ROOTLESS_IMAGE`, `ORCA_ROOTLESS_IMAGE`, `PASEO_ROOTLESS_IMAGE`, `MOLI_IMAGE`, and `PASEO_RELAY_IMAGE` in `.env`, then run:
+To pull prebuilt GHCR `:rootless` images instead of building locally, uncomment `AGENT_ROOTLESS_IMAGE`, `MULTICA_ROOTLESS_IMAGE`, `ORCA_ROOTLESS_IMAGE`, `PASEO_ROOTLESS_IMAGE`, and `MOLI_IMAGE` in `.env` (and optionally pin `PASEO_RELAY_IMAGE`), then run:
 
 ```bash
 docker compose -f docker-compose.rootless.yml pull
@@ -343,11 +343,15 @@ services:
 
 #### 6.2 Local / Intranet Paseo Relay (`--profile paseo-relay`)
 
-For local/LAN testing, `docker-compose.yml` (and `docker-compose.rootless.yml` via `extends`) provides an optional `paseo-relay` service on its own isolated bridge network (`paseo_relay_net`, `172.31.0.0/24` — never attached to `agent_net`). It runs as non-root UID `10001` with `read_only: true`, `/tmp` `tmpfs`, `RELEASE_DISTRIBUTION=none` (no `epmd` port `4369`), and no `COOKIE` file in the image.
+For local/LAN testing, `docker-compose.yml` (and `docker-compose.rootless.yml` via `extends`) provides an optional `paseo-relay` service using the official upstream `ghcr.io/getpaseo/paseo-relay:latest` image on its own isolated bridge network (`paseo_relay_net`, `172.31.0.0/24` — never attached to `agent_net`). Compose hardens the official image at runtime with non-root `user: "10001:10001"`, `read_only: true`, `/tmp` `tmpfs`, `HOME=/tmp`, `RELEASE_TMP=/tmp`, `ERL_CRASH_DUMP=/dev/null`, and `RELEASE_DISTRIBUTION=none` (disabling `epmd` on port `4369`).
+
+> **Upstream image notes:**
+> - **Architecture:** `ghcr.io/getpaseo/paseo-relay` currently publishes `linux/amd64` only. On ARM64 hosts running under QEMU/Rosetta emulation, Erlang/OTP 29's JIT requires `ERL_FLAGS="+JMsingle true"` to avoid dual-mapping segfaults.
+> - **Versioning & Cookie:** Upstream `:latest` tracks `main` (based on `debian:bookworm-slim`); for production, pin `PASEO_RELAY_IMAGE` to an immutable `@sha256:<digest>` or `:sha-<commit>`. The official image includes a baked-in world-readable `/app/releases/COOKIE`, which is unused while `RELEASE_DISTRIBUTION=none`; if you ever enable multi-node clustering (`RELEASE_DISTRIBUTION=name|sname`), you **must** set a high-entropy `RELEASE_COOKIE`.
 
 ```bash
-# Start local relay (bound to 127.0.0.1:4000; add -f docker-compose.rootless.yml on Rootless Docker)
-docker compose --profile paseo-relay up -d --build
+# Start local relay (pulls official image, bound to 127.0.0.1:4000; add -f docker-compose.rootless.yml on Rootless Docker)
+docker compose --profile paseo-relay up -d
 curl -sf http://127.0.0.1:4000/health   # {"status":"ok"}
 curl -sf http://127.0.0.1:4000/ready    # {"status":"ready"}
 ```
@@ -524,15 +528,15 @@ echo "wss://moli.example.com${WS_PATH}?token=<your-token>"
 
 ### 1. End-to-End Functional Test Workflow (`.github/workflows/functional-tests.yml`)
 
-Triggered automatically on every `push` to `main`, `pull_request`, manual `workflow_dispatch`, and as a **pre-publish gate** in `build-images.yml`. It runs two jobs on `linux/amd64` (both build all 6 images with the `full` agent preset); key results are also written to each job's **Summary** page. Both scripts are **CI-only** (they refuse to run unless `CI=true`, because they overwrite `.env`, chown `./data`, and run `docker compose down -v`).
+Triggered automatically on every `push` to `main`, `pull_request`, manual `workflow_dispatch`, and as a **pre-publish gate** in `build-images.yml`. It runs two jobs on `linux/amd64` (both build all 5 self-built images with the `full` agent preset and pull official `ghcr.io/getpaseo/paseo-relay:latest`); key results are also written to each job's **Summary** page. Both scripts are **CI-only** (they refuse to run unless `CI=true`, because they overwrite `.env`, chown `./data`, and run `docker compose down -v`).
 
 **Rootful job** — [`tests/run-functional-tests.sh`](./tests/run-functional-tests.sh) verifies:
-- Shell/Python syntax, Compose config validation (`docker-compose.yml`, standalone `docker-compose.rootless.yml`, `examples/moli-standalone`, `examples/moli-public`, `examples/paseo-relay`), a drift guard asserting both stacks resolve to identical `moli` & `paseo-relay` services, `agent_net` & `paseo_relay_net` networks, and agent runtime/network/env settings (`profiles`, `init`, `restart`, `cap_drop`, `security_opt`, `deploy`, `networks`, `depends_on`, `ports`, `environment`), verification that all 4 agent services mount `./data/state/ssh` in both stacks, rootful image ownership (`1000:1000` across `agent`, `multica`, `orca`, `paseo`), and Dockerfile Buildx checks (`Dockerfile.agent` rootful/rootless, `Dockerfile.moli`, `Dockerfile.paseo-relay`).
+- Shell/Python syntax, Compose config validation (`docker-compose.yml`, standalone `docker-compose.rootless.yml`, `examples/moli-standalone`, `examples/moli-public`, `examples/paseo-relay`), a drift guard asserting both stacks resolve to identical `moli` & `paseo-relay` services, `agent_net` & `paseo_relay_net` networks, and agent runtime/network/env settings (`profiles`, `init`, `restart`, `cap_drop`, `security_opt`, `deploy`, `networks`, `depends_on`, `ports`, `environment`), verification that all 4 agent services mount `./data/state/ssh` in both stacks, rootful image ownership (`1000:1000` across `agent`, `multica`, `orca`, `paseo`), and Dockerfile Buildx checks (`Dockerfile.agent` rootful/rootless, `Dockerfile.moli`).
 - `agent` container: non-root `1000:1000`, `zsh`, `mise`, all 5 Coding Agent CLIs (`agy`, `claude`, `codex` symlink, `goose`, `pi` isolated Node 24), auto-generated `agy` `settings.json`, no `[agent-sandbox] WARN` messages, Claude Code's root restriction not triggered for UID `1000`, `~/.ssh` persistence across `--force-recreate` with automatic OpenSSH permission tightening (`700` dir, `go-w` on `config`, `600` on PEM private keys while keeping `.pub`/`known_hosts` intact) and silent `:ro` mount handling, plus `GIT_AUTHOR_*`/`GIT_COMMITTER_*` commits and empty/incomplete env warnings.
 - Internal Distroless `moli`: UID `65532`/`nonroot`, no `/bin/sh`, read-only rootfs with `/tmp` tmpfs, `/json/version` (`172.28.0.10:9222`), `/status`, and `moli fetch` rendering of a local HTTP fixture on `agent_net` (no external site dependency).
 - `multica-edge`: one-shot `docker compose run --entrypoint multica` CLI invocation, shared `./data/state/ssh` mount, presence of the `auth status` subcommand, unauthenticated startup printing login guidance (without `docker-compose.rootless.yml`) with a non-zero exit, and an informational scan of the `multica` binary for Claude permission flags.
 - `orca-server`: `orca-ide --version`, shared `./data/state/ssh` mount, and live startup/pairing output.
-- `paseo-server` & local `paseo-relay`: one-shot `paseo --version`, `PASEO_HOME=/home/agent/.paseo`, `PASEO_CLI=/home/agent/.local/bin/paseo` wrapper execution without global `node` in `PATH`, private Node `PATH` isolation, shared `./data/state/ssh` mount, fail-closed refusal on whitespace-only / >72-byte `PASEO_PASSWORD` or unwritable `PASEO_HOME`, recovery from a stale PID-1 `paseo.pid` stamped with the host `boot_id`, `/api/health`, Web UI HTML, auto-generated `0600` `.generated-password` (never logged in plaintext), `/api/status` `401` vs `200` Bearer auth across all 3 precedence tiers (`PASEO_PASSWORD` > `/run/secrets/paseo_password` > `.generated-password`), `PASEO_RELAY_ENABLED=false` default, `paseo-relay` non-root UID `10001` / read-only rootfs / no `COOKIE` / no `epmd` port `4369` / `/health` & `/ready` & `/metrics`, strict `paseo_relay_net` isolation (cannot reach `172.28.0.10:9222`, unresolvable from `agent`), and a live `paseo-server` → `paseo-relay` WebSocket handshake (`paseo_relay_active_websockets >= 1`).
+- `paseo-server` & local `paseo-relay`: one-shot `paseo --version`, `PASEO_HOME=/home/agent/.paseo`, `PASEO_CLI=/home/agent/.local/bin/paseo` wrapper execution without global `node` in `PATH`, private Node `PATH` isolation, shared `./data/state/ssh` mount, fail-closed refusal on whitespace-only / >72-byte `PASEO_PASSWORD` or unwritable `PASEO_HOME`, recovery from a stale PID-1 `paseo.pid` stamped with the host `boot_id`, `/api/health`, Web UI HTML, auto-generated `0600` `.generated-password` (never logged in plaintext), `/api/status` `401` vs `200` Bearer auth across all 3 precedence tiers (`PASEO_PASSWORD` > `/run/secrets/paseo_password` > `.generated-password`), `PASEO_RELAY_ENABLED=false` default, official `paseo-relay` runtime hardening (non-root UID `10001`, read-only rootfs, `/tmp` `tmpfs`, `HOME=/tmp`, `RELEASE_TMP=/tmp`, `RELEASE_DISTRIBUTION=none` / `:nonode@nohost`, no `epmd` port `4369`, `/health` & `/ready` & `/metrics`), strict `paseo_relay_net` isolation (cannot reach `172.28.0.10:9222`, unresolvable from `agent`), and a live `paseo-server` → `paseo-relay` WebSocket handshake (`paseo_relay_active_websockets >= 1`).
 - Standalone `moli`: `examples/moli-standalone/` dedicated `moli_net` + cross-network client access (Distroless checks as above).
 - Public `moli-public`: `examples/moli-public/` behind a live `lucaslorentz/caddy-docker-proxy` instance verifying read-only rootfs, strict `caddy_ext`-only network isolation, HTTP `401` (missing/wrong Bearer or Query token), `403` (`Origin` header with a valid token), `200` (valid Bearer & Query tokens), and WebSocket upgrades through Caddy (`101` with `?token=`, `403` with `Origin`, `401` without token).
 - Public `paseo-relay-public`: `examples/paseo-relay/` behind the same live `caddy-docker-proxy` verifying strict `caddy_ext`-only network isolation, `/metrics` blocked with `403`, `/health` & `/ready` returning `200`, WebSocket `/ws` upgrade returning `101` even with a browser `Origin` header, and Caddy stripping `x-paseo-rerouted` / `x-reroute-target`.
@@ -566,10 +570,9 @@ Before publishing multi-architecture (`linux/amd64`, `linux/arm64`) images to GH
   - `ghcr.io/<owner>/<repo>/paseo:rootless` (inherits from `agent:full-rootless`)
 - Shared:
   - `ghcr.io/<owner>/<repo>/moli:latest` (latest Rust headless browser)
-  - `ghcr.io/<owner>/<repo>/paseo-relay:latest` (latest Elixir/OTP relay)
 
 **Manual On-Demand Builds:** Navigate to **Actions -> Build & Publish Agent Images -> Run workflow**:
-- **`mode: presets`**: Refreshes the preset matrix; optionally toggle `build_rootless` (default `true`), `build_moli`, `build_multica`, `build_orca`, `build_paseo`, and `build_paseo_relay`.
+- **`mode: presets`**: Refreshes the preset matrix; optionally toggle `build_rootless` (default `true`), `build_moli`, `build_multica`, `build_orca`, and `build_paseo`.
 - **`mode: custom`**: Pick `runtime_mode` (`rootful` or `rootless`), any combination of Coding Agents, and specify `custom_tag`; enabled `multica` / `orca` / `paseo` jobs automatically inherit `agent:<custom_tag>` and publish matching `<custom_tag>` and `<custom_tag>-YYYYMMDD-<run>` tags.
 
 > **First-Run Visibility Note:** Newly pushed GHCR packages default to **Private**. Internal CI Stage 2 pulls work automatically via OCI `source` labels; if you want unauthenticated local `docker compose pull`, change package visibility to **Public** under **Packages -> Package settings**.

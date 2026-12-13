@@ -6,7 +6,7 @@ This document defines architectural constraints, regression-prevention rules, an
 
 ## 1. Project Architecture Overview
 
-Built on **Debian 13 (`trixie-slim`)**, the project uses a decoupled **6-image architecture ("Unified Agent Base + Dedicated Orchestrator Sub-images + Standalone Browser & Relay")**. All containers run as non-root from PID 1 on rootful Docker; with `docker-compose.rootless.yml` on Rootless Docker the agent services run as namespaced UID `0` (see §1.2).
+Built on **Debian 13 (`trixie-slim`)**, the project uses a decoupled **5-image self-built architecture ("Unified Agent Base + Dedicated Orchestrator Sub-images + Standalone Browser")**, paired with the external official **`ghcr.io/getpaseo/paseo-relay`** image (Debian 12 `bookworm-slim`, `linux/amd64`-only — explicit exception to the Debian 13 baseline, hardened via Compose runtime flags). All containers run as non-root from PID 1 on rootful Docker; with `docker-compose.rootless.yml` on Rootless Docker the agent services run as namespaced UID `0` (see §1.2).
 
 ### 1.1 Images and File Responsibilities
 
@@ -17,14 +17,14 @@ Built on **Debian 13 (`trixie-slim`)**, the project uses a decoupled **6-image a
 | `Dockerfile.orca` | `orca` (`latest` + `rootless`) | `BASE_IMAGE` (`agent`) | Orca Remote Server sub-image (Compose `--profile orca`); inherits active user and `APP_HOME` from `BASE_IMAGE` (`ORCA_USER_DATA_PATH="${APP_HOME}/.config/orca"`) |
 | `Dockerfile.paseo` | `paseo` (`latest` + `rootless`) | `BASE_IMAGE` (`agent`) | Paseo Server + bundled Web UI sub-image with isolated Node 24 runtime (Compose `--profile paseo`); inherits active user and `APP_HOME` from `BASE_IMAGE` (`PASEO_HOME="${APP_HOME}/.paseo"`) |
 | `Dockerfile.moli` | `moli` (`latest`) | `gcr.io/distroless/cc-debian13:nonroot` (build: `rust:slim-trixie`, staging: `debian:trixie-slim`) | Standalone Rust CDP / WebDriver browser (`lexmount/moli`) on Distroless: UID `65532`, no shell/`curl`, read-only root filesystem (shared by rootful and rootless stacks) |
-| `Dockerfile.paseo-relay` | `paseo-relay` (`latest`) | `debian:trixie-slim` (build: `hexpm/elixir:*-debian-trixie-slim`) | Standalone Elixir/OTP E2EE WebSocket relay (`getpaseo/paseo-relay`): UID `10001`, `RELEASE_DISTRIBUTION=none` (no `epmd`/cookie), read-only rootfs (shared by rootful and rootless stacks) |
+| *(external image)* | `ghcr.io/getpaseo/paseo-relay:latest` | Upstream `debian:bookworm-slim` (`linux/amd64` only) | Official Elixir/OTP E2EE WebSocket relay (`getpaseo/paseo-relay`); hardened at Compose runtime with `user: "10001:10001"`, `HOME=/tmp`, `RELEASE_TMP=/tmp`, `RELEASE_DISTRIBUTION=none`, `ERL_CRASH_DUMP=/dev/null`, and `read_only: true` (shared by rootful and rootless stacks) |
 | `docker-compose.yml` | Internal workstation stack (Rootful) | — | Orchestrates rootful `agent`, `multica-edge`, `orca-server`, `paseo-server` (`/home/agent` mounts), private `moli`, and optional local `paseo-relay` (on isolated `paseo_relay_net`) |
 | `docker-compose.rootless.yml` | Internal workstation stack (Rootless, standalone) | — | Standalone stack for Rootless Docker (`RUNTIME_MODE=rootless`, `*_ROOTLESS_IMAGE` / `*:rootless-local`, `/root` mounts) so image files and bind-mount ownership both natively match UID `0` (= host user); reuses `moli` and `paseo-relay` via `extends` from `docker-compose.yml`. Never stack it with `docker-compose.yml` |
 | `scripts/rootless-fix-data-ownership.sh` | — | — | One-shot migration of subordinate-UID-owned `./data` to the host user (`busybox chown -hR 0:0`); refuses on rootful Docker |
 | `../moli-public/` | External DMZ stack (standalone) | Reuses `moli` image | Public-facing CDP endpoint attached only to `caddy_ext`, authenticated via `caddy-docker-proxy` |
 | `examples/moli-standalone/` | Standalone `moli` stack (template) | Reuses `moli` image | Independent `moli` on dedicated `moli_net` (`172.29.0.0/24`, fixed IP `172.29.0.10`) + cross-network client example |
 | `examples/moli-public/` | External DMZ stack (template) | Reuses `moli` image | Public-facing CDP endpoint attached only to `caddy_ext`, authenticated via `caddy-docker-proxy` labels (CI-tested reference for `../moli-public/` deployments) |
-| `examples/paseo-relay/` | External DMZ relay stack (template) | Reuses `paseo-relay` image | Public-facing Paseo E2EE WebSocket relay attached only to `caddy_ext`, blocking `/metrics` (`403`) and stripping internal routing headers via `caddy-docker-proxy` |
+| `examples/paseo-relay/` | External DMZ relay stack (template) | Reuses official `ghcr.io/getpaseo/paseo-relay` | Public-facing Paseo E2EE WebSocket relay attached only to `caddy_ext`, hardened via Compose runtime flags, blocking `/metrics` (`403`) and stripping internal routing headers via `caddy-docker-proxy` |
 | `.github/workflows/build-images.yml` | Multi-arch GHCR packages | — | Scheduled and manual `linux/amd64` + `linux/arm64` builds with OCI repository-link labels, gated by functional tests |
 | `.github/workflows/functional-tests.yml` + `tests/run-functional-tests.sh` + `tests/run-rootless-tests.sh` + `tests/cdp_probe.py` | — (no push) | — | End-to-end functional tests (rootful job + real Rootless Docker job) on push/PR/dispatch and as Stage 0 pre-publish gate (`workflow_call`). **CI-only** scripts; key results go to the job summary; `cdp_probe.py` is a minimal CDP client (websocket-client) used to verify `--block-private-networks` |
 
@@ -151,9 +151,9 @@ Every item below stems from a resolved production issue. Do not regress these fi
     * **Cause:** `@getpaseo/cli` bundles `@getpaseo/server` (prebuilt N-API `node-pty` and `dist/server/web-ui/`); without `PASEO_CLI`, Paseo terminals and agent hooks resolve `@getpaseo/cli/bin/paseo` (`#!/usr/bin/env -S node`) and fail when global `node` is absent; starting Paseo without `PASEO_PASSWORD` (or with whitespace-only `PASEO_PASSWORD`, which upstream `.trim()` treats as empty) exposes unauthenticated daemon control; omitting `PASEO_RELAY_ENABLED` falls back to connecting to `relay.paseo.sh`; hardcoding `PASEO_HOME=/home/agent/.paseo` breaks `:rootless` `/root` conventions; a stale `paseo.pid` with `"pid": 1` from a `SIGKILL`ed no-`--init` run collides with `docker-init` under `init: true`.
     * **Rule:** Set `PASEO_HOME="${APP_HOME}/.paseo"` (pre-created mode `700`) and `PASEO_CLI="${APP_HOME}/.local/bin/paseo"`, install `@getpaseo/cli@${PASEO_VERSION:-latest}` (with defensive `ONNXRUNTIME_NODE_INSTALL=skip`) into `${APP_HOME}/.local/share/paseo-runtime` using an isolated `mise` Node 24 runtime, invoke the private `node` binary directly without prepending it to `PATH`, and call `normalize-root-ownership` in the same `RUN` layer. At runtime, resolve password via `PASEO_PASSWORD` → `/run/secrets/paseo_password` → auto-generated `0600` `${PASEO_HOME}/.generated-password` (reject empty/whitespace-only, unreadable secret, unwritable dir, or >72 UTF-8 bytes; never log plaintext), explicitly default `PASEO_RELAY_ENABLED=false`, and remove any stale `${PASEO_HOME}/paseo.pid` when no private `node` process is running in the container PID namespace.
 
-22. **Paseo Relay Erlang Cookie Leak, `bin/<rel>` `COOKIE` Read Under `set -e`, Distribution, QEMU Arm64 JIT, Layer Copy-Up & Resource Bounds (`Dockerfile.paseo-relay`, `examples/paseo-relay/`)**
-    * **Cause:** `mix release` leaves a build-time `releases/COOKIE` inside the image and starts `epmd` on port `4369` by default (allowing remote BEAM code execution from any peer on the same network); however, Elixir's generated `bin/paseo_relay` sources `releases/<vsn>/env.sh` and then unconditionally runs `RELEASE_COOKIE="${RELEASE_COOKIE:-"$(cat "$RELEASE_ROOT/releases/COOKIE")"}"` under `set -e` even when `RELEASE_DISTRIBUTION=none` (failing with `cat: /app/releases/COOKIE: No such file or directory` if `COOKIE` is merely deleted, whereas baking a static `ENV RELEASE_COOKIE` would leave a shared known cookie if an operator later enables `RELEASE_DISTRIBUTION=name|sname`); running `chmod -R` after `COPY --from=build` duplicates the OTP release layer (~40–60 MB); upstream defaults (`50,000` WebSockets, `512 MiB` ingress budget) exceed typical container memory caps; Erlang JIT dual-mapping can segfault under QEMU `linux/arm64` builds in **any** stage that executes BEAM (`mix` or `bin/paseo_relay eval`).
-    * **Rule:** Delete `releases/COOKIE`, append a guard to `releases/*/env.sh` (when `${RELEASE_DISTRIBUTION:-sname}` is `none` and `RELEASE_COOKIE` is unset, export an ephemeral per-invocation CSPRNG cookie from `/dev/urandom`; otherwise fail closed if `RELEASE_COOKIE` is empty), and run `chmod -R a+rX` inside the `build` stage before `COPY --from=build`. Run as non-root UID `10001` on matching Debian 13 `trixie-slim` with `read_only: true`, `RELEASE_DISTRIBUTION=none`, `RELEASE_TMP=/tmp`, and `ERL_CRASH_DUMP=/dev/null`, and scope `ERL_FLAGS="+JMsingle true"` to build-time `RUN` instructions only (both `mix` in `build` and `paseo_relay eval` in the final stage, never runtime `ENV`). Bound `PASEO_RELAY_ACCEPTORS`, `PASEO_RELAY_CONNECTIONS_PER_ACCEPTOR`, and `PASEO_RELAY_INGRESS_BUDGET_BYTES` (`>= 134217728` = `32 MiB * 4`) to match container memory. In `examples/paseo-relay/`, block `/metrics` (`403`) in `0_handle` and strip `x-paseo-rerouted` / `x-reroute-target` in `1_handle`; when polling readiness through a shared `caddy-docker-proxy` `:80` listener in CI, always verify the `/ready` JSON body (`{"status":"ready"}`) rather than HTTP `200` status alone (Caddy returns an empty-body `200` for unmatched `Host` headers before reloading new site labels, while BEAM is still booting on port `4000`).
+22. **Official `paseo-relay` Runtime Hardening, Baked-In `COOKIE`, `amd64`-Only Caveat, Resource Bounds & Caddy Readiness (`docker-compose.yml`, `examples/paseo-relay/`)**
+    * **Cause:** The upstream official `ghcr.io/getpaseo/paseo-relay` image runs as `root` with `HOME=/app` (fails under `read_only: true` because `config/runtime.exs` writes `*.runtime.sys.config` into `$RELEASE_TMP`, defaulting to `/app/tmp`), enables Erlang distribution (`epmd` on port `4369`) by default, ships a world-readable static `/app/releases/COOKIE` (`0644 root:root`) inside the public image (so switching to distributed mode without a custom `RELEASE_COOKIE` is a remote BEAM RCE hazard; we intentionally do not add a Compose entrypoint wrapper guard and instead rely on `RELEASE_DISTRIBUTION=none` + documentation), currently publishes `linux/amd64` only (ARM64 emulation via QEMU hits OTP 29 JIT dual-mapping segfaults without `ERL_FLAGS="+JMsingle true"`), and defaults to `50,000` WebSockets / `512 MiB` ingress budget.
+    * **Rule:** Always harden `paseo-relay` and `paseo-relay-public` in Compose with `user: "10001:10001"`, `read_only: true`, `/tmp` `tmpfs` (`noexec,nosuid`), `HOME=/tmp`, `RELEASE_TMP=/tmp`, `RELEASE_DISTRIBUTION=none`, `ERL_CRASH_DUMP=/dev/null`, and bounded `PASEO_RELAY_ACCEPTORS`, `PASEO_RELAY_CONNECTIONS_PER_ACCEPTOR`, and `PASEO_RELAY_INGRESS_BUDGET_BYTES` (`>= 134217728` = `32 MiB * 4`). Do not override `RELEASE_COOKIE` with a static placeholder; document that enabling clustering (`RELEASE_DISTRIBUTION=name|sname`) requires setting a high-entropy `RELEASE_COOKIE`, and that production deployments should pin `PASEO_RELAY_IMAGE` to `@sha256:<digest>`. In `examples/paseo-relay/`, block `/metrics` (`403`) in `0_handle` and strip `x-paseo-rerouted` / `x-reroute-target` in `1_handle`; when polling readiness through a shared `caddy-docker-proxy` `:80` listener in CI, always verify the `/ready` JSON body (`{"status":"ready"}`) rather than HTTP `200` status alone (Caddy returns an empty-body `200` for unmatched `Host` headers before reloading new site labels, while BEAM is still booting on port `4000`).
 
 ---
 
@@ -178,7 +178,7 @@ docker compose up -d --build
 docker compose --profile multica up -d --build
 docker compose --profile orca up -d --build
 docker compose --profile paseo up -d --build
-docker compose --profile paseo-relay up -d --build
+docker compose --profile paseo-relay up -d
 
 # Rootless Docker: skip the chown above and use standalone docker-compose.rootless.yml
 docker compose -f docker-compose.rootless.yml up -d --build
@@ -187,7 +187,7 @@ docker compose -f docker-compose.rootless.yml up -d --build
 
 ### 3.2 Switching to Prebuilt GHCR Images
 
-Uncomment and set `AGENT_IMAGE`, `MULTICA_IMAGE`, `ORCA_IMAGE`, `PASEO_IMAGE`, `MOLI_IMAGE`, and `PASEO_RELAY_IMAGE` (or `AGENT_ROOTLESS_IMAGE`, `MULTICA_ROOTLESS_IMAGE`, `ORCA_ROOTLESS_IMAGE`, `PASEO_ROOTLESS_IMAGE`, `MOLI_IMAGE`, and `PASEO_RELAY_IMAGE` for Rootless Docker) in `.env`, then run:
+Uncomment and set `AGENT_IMAGE`, `MULTICA_IMAGE`, `ORCA_IMAGE`, `PASEO_IMAGE`, and `MOLI_IMAGE` (or `AGENT_ROOTLESS_IMAGE`, `MULTICA_ROOTLESS_IMAGE`, `ORCA_ROOTLESS_IMAGE`, `PASEO_ROOTLESS_IMAGE`, and `MOLI_IMAGE` for Rootless Docker) in `.env` — and optionally pin `PASEO_RELAY_IMAGE` to an immutable upstream `ghcr.io/getpaseo/paseo-relay@sha256:<digest>` — then run:
 
 ```bash
 docker compose pull
@@ -206,7 +206,6 @@ docker compose -f docker-compose.rootless.yml --profile multica --profile orca -
 docker buildx build --check -f Dockerfile.agent .
 docker buildx build --check --build-arg RUNTIME_MODE=rootless -f Dockerfile.agent .
 docker buildx build --check -f Dockerfile.moli .
-docker buildx build --check -f Dockerfile.paseo-relay .
 
 # 2. Check container status and CLI binaries (ensure no broken symlinks or permission errors)
 docker compose ps
@@ -227,7 +226,7 @@ docker compose --profile multica run --rm --entrypoint multica multica-edge vers
 docker compose --profile paseo run --rm --no-deps --entrypoint paseo paseo-server --version
 ```
 
-> Full end-to-end coverage (all 6 images, `examples/moli-standalone`, `examples/moli-public` and `examples/paseo-relay` behind a real `caddy-docker-proxy`, `--block-private-networks` enforcement against RFC1918 / loopback / `169.254.169.254` compared to a control `moli`, live `paseo-server` ↔ `paseo-relay` handshake, and a separate real Rootless Docker job covering ownership, migration, resource limits, Claude/`IS_SANDBOX`, and live rootless `paseo-server` ↔ `paseo-relay` handshake) runs in GitHub Actions via `.github/workflows/functional-tests.yml`. When changing any Dockerfile, entrypoint, Compose file, script, or example, update `tests/run-functional-tests.sh` / `tests/run-rootless-tests.sh` and the README(s) (`README.md` + `README.zh-CN.md`) together, and only document behavior that the test suite verifies.
+> Full end-to-end coverage (all 5 self-built images + official `ghcr.io/getpaseo/paseo-relay`, `examples/moli-standalone`, `examples/moli-public` and `examples/paseo-relay` behind a real `caddy-docker-proxy`, `--block-private-networks` enforcement against RFC1918 / loopback / `169.254.169.254` compared to a control `moli`, live `paseo-server` ↔ `paseo-relay` handshake, and a separate real Rootless Docker job covering ownership, migration, resource limits, Claude/`IS_SANDBOX`, and live rootless `paseo-server` ↔ `paseo-relay` handshake) runs in GitHub Actions via `.github/workflows/functional-tests.yml`. When changing any Dockerfile, entrypoint, Compose file, script, or example, update `tests/run-functional-tests.sh` / `tests/run-rootless-tests.sh` and the README(s) (`README.md` + `README.zh-CN.md`) together, and only document behavior that the test suite verifies.
 
 ---
 
@@ -241,7 +240,7 @@ docker compose --profile paseo run --rm --no-deps --entrypoint paseo paseo-serve
 * **Tagging Convention:**
   * `agent`: `core`, `full`, `latest` (alias of `full`), `core-rootless`, `full-rootless`, `rootless` (alias of `full-rootless`), and `<tag>-YYYYMMDD-<run>`.
   * `multica` / `orca` / `paseo`: `latest`, `YYYYMMDD-<run>`, `rootless`, `rootless-YYYYMMDD-<run>` (`custom` mode tags `<custom_tag>` and `<custom_tag>-YYYYMMDD-<run>`).
-  * `moli` / `paseo-relay`: `latest` and `YYYYMMDD-<run>` (shared across rootful and rootless).
+  * `moli`: `latest` and `YYYYMMDD-<run>` (shared across rootful and rootless; `paseo-relay` is pulled directly from upstream `ghcr.io/getpaseo/paseo-relay`).
 
 ---
 

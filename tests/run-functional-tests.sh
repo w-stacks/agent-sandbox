@@ -101,7 +101,7 @@ public_compose() {
 }
 
 relay_public_compose() {
-    PASEO_RELAY_IMAGE=paseo-relay:local \
+    PASEO_RELAY_IMAGE="${PASEO_RELAY_IMAGE:-ghcr.io/getpaseo/paseo-relay:latest}" \
     CADDY_EXT_NETWORK="${CADDY_NETWORK}" \
     PASEO_RELAY_PUBLIC_SITE="${PASEO_RELAY_PUBLIC_SITE}" \
         docker compose -f examples/paseo-relay/docker-compose.yml "$@"
@@ -233,13 +233,12 @@ relay_public_compose config --quiet
 docker buildx build --check -f Dockerfile.agent .
 docker buildx build --check --build-arg RUNTIME_MODE=rootless -f Dockerfile.agent .
 docker buildx build --check -f Dockerfile.moli .
-docker buildx build --check -f Dockerfile.paseo-relay .
 echo "[OK] Static & Compose syntax checks passed"
 
 # ==============================================================================
-# Phase 2: Prepare Persistent Directories & Build All 6 Images (full preset)
+# Phase 2: Prepare Persistent Directories, Build All 5 Images & Pull Official Relay
 # ==============================================================================
-log "Phase 2: Build All 6 Images (agent:full, multica, orca, paseo, moli-distroless, paseo-relay)"
+log "Phase 2: Build All 5 Images (agent:full, multica, orca, paseo, moli-distroless) & Pull Official paseo-relay"
 
 mkdir -p data/workspace data/mise data/mise-cache \
     data/state/gemini data/state/claude data/state/codex data/state/goose \
@@ -249,7 +248,8 @@ chmod 775 data/state/ssh
 sudo chown -R 1000:1000 data
 
 docker compose "${ALL_PROFILES[@]}" build
-echo "[OK] All 6 images built successfully"
+docker compose --profile paseo-relay pull paseo-relay
+echo "[OK] All 5 images built and official paseo-relay pulled successfully"
 
 # Rootful images must keep /home/agent (and /opt/orca-server) owned by agent 1000:1000;
 # scripts/normalize-root-ownership.sh must stay a no-op here (APP_USER=agent).
@@ -537,22 +537,18 @@ assert_hardened_relay() {
     docker exec "${container}" sh -c '
         set -eu
         test "$(id -u)" = "10001"
-        test ! -e /app/releases/COOKIE
-        grep -qE "^[0-9a-f]{40}$" /app/RELAY_COMMIT
+        test "${HOME}" = "/tmp"
+        test "${RELEASE_TMP}" = "/tmp"
+        test "${RELEASE_DISTRIBUTION}" = "none"
         # epmd 默认端口 4369 = 0x1111；RELEASE_DISTRIBUTION=none 时绝不能监听
         if grep -qiE "^ *[0-9]+: [0-9A-Fa-f]+:1111 [0-9A-Fa-f]+:[0-9A-Fa-f]+ 0A " /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
             echo "epmd port 4369 is listening!" >&2
             exit 1
         fi
-        # 默认 RELEASE_DISTRIBUTION=none 下 CLI 子命令无需 releases/COOKIE 即可正常运行
-        /app/bin/paseo_relay version >/dev/null
-        # 分布式模式未显式提供 RELEASE_COOKIE 时必须 Fail-Closed 拒绝启动，防止回退静态共享 Cookie
-        if RELEASE_DISTRIBUTION=sname /app/bin/paseo_relay version >/dev/null 2>&1; then
-            echo "RELEASE_DISTRIBUTION=sname without RELEASE_COOKIE did not fail closed!" >&2
-            exit 1
-        fi
-    ' || fail "${container} failed non-root / no-COOKIE / no-epmd / cookie-guard checks"
-    echo "[OK] ${container} hardened (uid=10001, read-only rootfs, /tmp tmpfs, no COOKIE, no epmd 4369)"
+        # 验证非 root + read_only 环境下官方 release CLI 与非分布式模式（nonode@nohost）正常
+        /app/bin/paseo_relay eval ":nonode@nohost = Node.self(); IO.puts(:ok)" >/dev/null
+    ' || fail "${container} failed non-root / read-only / no-epmd / nonode checks"
+    echo "[OK] ${container} hardened (uid=10001, read-only rootfs, /tmp tmpfs, RELEASE_DISTRIBUTION=none, no epmd 4369)"
 }
 
 # One-shot Paseo CLI, PASEO_CLI wrapper (for terminal hooks without global node), PATH isolation, and shared ~/.ssh check

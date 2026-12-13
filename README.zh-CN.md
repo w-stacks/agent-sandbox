@@ -6,16 +6,16 @@
 
 ## 架构概览
 
-本项目采用解耦的 **6 镜像架构（统一 Agent 底座 + 专用编排子镜像 + 独立无头浏览器与中继）**：
+本项目采用解耦的 **5 镜像自建架构（统一 Agent 底座 + 专用编排子镜像 + 独立无头浏览器）**，并配套复用上游官方 [`ghcr.io/getpaseo/paseo-relay`](https://github.com/getpaseo/paseo-relay) 镜像：
 
-| Compose 服务 | Dockerfile | 基础镜像 | 说明 | 启用方式 |
+| Compose 服务 | 来源 / Dockerfile | 基础镜像 | 说明 | 启用方式 |
 | :--- | :--- | :--- | :--- | :--- |
 | `agent` | `Dockerfile.agent` | `debian:trixie-slim` | 交互式 `zsh` 工作站，内置 `mise` 与按需安装的 Coding Agents | 默认启动 |
 | `multica-edge` | `Dockerfile.multica` | `agent` | 前台 PID 1 运行 Multica 边缘守护进程 | `--profile multica` |
 | `orca-server` | `Dockerfile.orca` | `agent` | 以无头远程服务模式运行 `orca-ide serve` | `--profile orca` |
 | `paseo-server` | `Dockerfile.paseo` | `agent` | 运行 Paseo 守护进程与内置 Web UI（`0.0.0.0:6767`），内置隔离 Node 24 运行时 | `--profile paseo` |
 | `moli` | `Dockerfile.moli` | `gcr.io/distroless/cc-debian13:nonroot` | 基于 Google Distroless 的私有 Rust CDP / WebDriver 浏览器（UID `65532`，无 shell / 包管理器，只读根文件系统，内部固定 IP `http://172.28.0.10:9222`） | 自动随栈启动 |
-| `paseo-relay` | `Dockerfile.paseo-relay` | `debian:trixie-slim` | 独立 Elixir/OTP 端到端加密 WebSocket 中继（UID `10001`，关闭分布式，只读根文件系统，独立 `paseo_relay_net`） | `--profile paseo-relay` |
+| `paseo-relay` | 官方 `ghcr.io/getpaseo/paseo-relay:latest` | `debian:bookworm-slim`（仅 `linux/amd64`） | 上游 Elixir/OTP 端到端加密 WebSocket 中继，通过 Compose 运行时加固（UID `10001`、`RELEASE_DISTRIBUTION=none`、只读根文件系统、独立 `paseo_relay_net`） | `--profile paseo-relay` |
 
 ### 底座镜像构建开关（`Dockerfile.agent`）
 
@@ -52,7 +52,7 @@ sudo chown -R 1000:1000 data
 - 本地构建时可将 `PUID` / `PGID` 设为宿主机当前用户（`id -u` / `id -g`）；若拉取 GHCR 预构建镜像请保持 `1000:1000`。
 - 按宿主机资源适当调整 `AGENT_CPUS` / `AGENT_MEMORY` / `MOLI_CPUS` / `MOLI_MEMORY` / `PASEO_RELAY_CPUS` / `PASEO_RELAY_MEMORY`。
 - **本地构建：** 保持所有 `*_IMAGE` 变量为注释状态（Rootful 默认 `*:local`，Rootless 默认 `*:rootless-local`），按需开启 `INSTALL_*` 开关。
-- **使用 GHCR 预构建镜像：** 取消对应模式的 `*_IMAGE` 变量注释（Rootful 使用 `AGENT_IMAGE` / `MULTICA_IMAGE` / `ORCA_IMAGE` / `PASEO_IMAGE`，Rootless 使用 `AGENT_ROOTLESS_IMAGE` / `MULTICA_ROOTLESS_IMAGE` / `ORCA_ROOTLESS_IMAGE` / `PASEO_ROOTLESS_IMAGE`，共用 `MOLI_IMAGE` 与 `PASEO_RELAY_IMAGE`）并填入你的 `ghcr.io/<owner>/<repo>/...` 标签。
+- **使用 GHCR 预构建镜像：** 取消对应模式的 `*_IMAGE` 变量注释（Rootful 使用 `AGENT_IMAGE` / `MULTICA_IMAGE` / `ORCA_IMAGE` / `PASEO_IMAGE`，Rootless 使用 `AGENT_ROOTLESS_IMAGE` / `MULTICA_ROOTLESS_IMAGE` / `ORCA_ROOTLESS_IMAGE` / `PASEO_ROOTLESS_IMAGE`，共用 `MOLI_IMAGE`）并填入你的 `ghcr.io/<owner>/<repo>/...` 标签。`paseo-relay` 默认直接拉取官方 `ghcr.io/getpaseo/paseo-relay:latest`（生产环境建议通过 `PASEO_RELAY_IMAGE` 固定到 `@sha256:<digest>`）。
 
 ### 2. 启动默认工作站
 
@@ -109,10 +109,10 @@ docker compose -f docker-compose.rootless.yml exec agent zsh
 docker compose -f docker-compose.rootless.yml --profile multica up -d --build
 docker compose -f docker-compose.rootless.yml --profile orca up -d --build
 docker compose -f docker-compose.rootless.yml --profile paseo up -d --build
-docker compose -f docker-compose.rootless.yml --profile paseo-relay up -d --build
+docker compose -f docker-compose.rootless.yml --profile paseo-relay up -d
 ```
 
-如需拉取 GHCR 预构建的 `:rootless` 镜像，请在 `.env` 中取消 `AGENT_ROOTLESS_IMAGE`、`MULTICA_ROOTLESS_IMAGE`、`ORCA_ROOTLESS_IMAGE`、`PASEO_ROOTLESS_IMAGE`、`MOLI_IMAGE` 与 `PASEO_RELAY_IMAGE` 的注释，然后执行：
+如需拉取 GHCR 预构建的 `:rootless` 镜像，请在 `.env` 中取消 `AGENT_ROOTLESS_IMAGE`、`MULTICA_ROOTLESS_IMAGE`、`ORCA_ROOTLESS_IMAGE`、`PASEO_ROOTLESS_IMAGE` 与 `MOLI_IMAGE` 的注释（按需固定 `PASEO_RELAY_IMAGE`），然后执行：
 
 ```bash
 docker compose -f docker-compose.rootless.yml pull
@@ -343,11 +343,15 @@ services:
 
 #### 6.2 本地/内网 Paseo Relay（`--profile paseo-relay`）
 
-如需本地或内网联调，`docker-compose.yml`（以及 `docker-compose.rootless.yml` 通过 `extends` 复用）提供了可选的 `paseo-relay` 服务，仅接入独立桥接网络 `paseo_relay_net`（`172.31.0.0/24`，绝不接入 `agent_net`）。容器以非 root UID `10001`、只读根文件系统、`/tmp` `tmpfs` 与 `RELEASE_DISTRIBUTION=none`（不启动 `epmd` 4369 端口、镜像内无 `COOKIE`）运行。
+如需本地或内网联调，`docker-compose.yml`（以及 `docker-compose.rootless.yml` 通过 `extends` 复用）提供了可选的 `paseo-relay` 服务，直接复用上游官方 `ghcr.io/getpaseo/paseo-relay:latest` 镜像，并仅接入独立桥接网络 `paseo_relay_net`（`172.31.0.0/24`，绝不接入 `agent_net`）。Compose 在运行时对官方镜像补齐安全加固：`user: "10001:10001"`、只读根文件系统、`/tmp` `tmpfs`、`HOME=/tmp`、`RELEASE_TMP=/tmp`、`ERL_CRASH_DUMP=/dev/null` 与 `RELEASE_DISTRIBUTION=none`（关闭 `epmd` 4369 端口）。
+
+> **上游官方镜像注意事项：**
+> - **架构限制：** `ghcr.io/getpaseo/paseo-relay` 当前仅提供 `linux/amd64`。在 ARM64 宿主机上通过 QEMU / Rosetta 模拟运行时，Erlang/OTP 29 JIT 需要设置 `ERL_FLAGS="+JMsingle true"` 以避免双映射段错误。
+> - **版本固定与 Cookie：** 官方 `:latest` 跟随上游 `main` 滚动更新（基于 `debian:bookworm-slim`），生产环境建议通过 `PASEO_RELAY_IMAGE` 固定到不可变引用 `@sha256:<digest>` 或 `:sha-<commit>`。官方镜像内置全局可读的 `/app/releases/COOKIE`，在 `RELEASE_DISTRIBUTION=none` 下不会启用；若后续改为多节点集群（`RELEASE_DISTRIBUTION=name|sname`），**务必**同时显式设置高熵 `RELEASE_COOKIE`。
 
 ```bash
-# 启动本地中继（默认仅绑定 127.0.0.1:4000；Rootless Docker 下加 -f docker-compose.rootless.yml）
-docker compose --profile paseo-relay up -d --build
+# 启动本地中继（拉取官方镜像，默认仅绑定 127.0.0.1:4000；Rootless Docker 下加 -f docker-compose.rootless.yml）
+docker compose --profile paseo-relay up -d
 curl -sf http://127.0.0.1:4000/health   # {"status":"ok"}
 curl -sf http://127.0.0.1:4000/ready    # {"status":"ready"}
 ```
@@ -524,15 +528,15 @@ echo "wss://moli.example.com${WS_PATH}?token=<your-token>"
 
 ### 1. 完整端到端功能测试工作流（`.github/workflows/functional-tests.yml`）
 
-在推送至 `main`、`pull_request`、手动触发 `workflow_dispatch`，以及 `build-images.yml` **发布前门禁**阶段自动运行。工作流在 `linux/amd64` 上运行两个任务（都会以 `full` 预设构建全部 6 个镜像），关键结果同时写入各任务的 **Summary** 概览页。两个脚本都**仅限 CI 运行**（未设置 `CI=true` 时拒绝执行，因为它们会覆盖 `.env`、修改 `./data` 属主并执行 `docker compose down -v`）。
+在推送至 `main`、`pull_request`、手动触发 `workflow_dispatch`，以及 `build-images.yml` **发布前门禁**阶段自动运行。工作流在 `linux/amd64` 上运行两个任务（都会以 `full` 预设构建全部 5 个自建镜像并拉取官方 `ghcr.io/getpaseo/paseo-relay:latest`），关键结果同时写入各任务的 **Summary** 概览页。两个脚本都**仅限 CI 运行**（未设置 `CI=true` 时拒绝执行，因为它们会覆盖 `.env`、修改 `./data` 属主并执行 `docker compose down -v`）。
 
 **Rootful 任务** —— [`tests/run-functional-tests.sh`](./tests/run-functional-tests.sh) 验证：
-- Shell/Python 语法、Compose 配置校验（`docker-compose.yml`、独立 `docker-compose.rootless.yml`、`examples/moli-standalone`、`examples/moli-public`、`examples/paseo-relay`）、防漂移检查（断言两套栈解析出的 `moli` 与 `paseo-relay` 服务、`agent_net` 与 `paseo_relay_net` 网络以及 agent 类服务的 `profiles`/`init`/`restart`/`cap_drop`/`security_opt`/`deploy`/`networks`/`depends_on`/`ports`/`environment` 完全一致）、两套栈全部 4 个 agent 服务均挂载 `./data/state/ssh` 校验、Rootful 镜像属主校验（`agent` / `multica` / `orca` / `paseo` 保持 `1000:1000`），以及 Dockerfile Buildx 检查（覆盖 `Dockerfile.agent` 的 `rootful` 与 `rootless`、`Dockerfile.moli`、`Dockerfile.paseo-relay`）。
+- Shell/Python 语法、Compose 配置校验（`docker-compose.yml`、独立 `docker-compose.rootless.yml`、`examples/moli-standalone`、`examples/moli-public`、`examples/paseo-relay`）、防漂移检查（断言两套栈解析出的 `moli` 与 `paseo-relay` 服务、`agent_net` 与 `paseo_relay_net` 网络以及 agent 类服务的 `profiles`/`init`/`restart`/`cap_drop`/`security_opt`/`deploy`/`networks`/`depends_on`/`ports`/`environment` 完全一致）、两套栈全部 4 个 agent 服务均挂载 `./data/state/ssh` 校验、Rootful 镜像属主校验（`agent` / `multica` / `orca` / `paseo` 保持 `1000:1000`），以及 Dockerfile Buildx 检查（覆盖 `Dockerfile.agent` 的 `rootful` 与 `rootless`、`Dockerfile.moli`）。
 - `agent` 容器：非 root `1000:1000`、`zsh`、`mise`、全部 5 个 Coding Agent CLI（`agy`、`claude`、`codex` 软链映射、`goose`、`pi` 私有 Node 24）、`agy` `settings.json` 自动初始化、不出现 `[agent-sandbox] WARN` 警告、UID `1000` 不会触发 Claude Code 的 root 限制、`~/.ssh` 在 `--force-recreate` 后持久化与 OpenSSH 权限自动收敛（目录 `700`、`config` 去 `go-w`、PEM 私钥 `600` 且保留 `.pub`/`known_hosts` 原权限）及 `:ro` 挂载无误告警，以及 `GIT_AUTHOR_*`/`GIT_COMMITTER_*` 生效提交与空值/半配告警。
 - 内部 Distroless `moli`：UID `65532`/`nonroot`、不存在 `/bin/sh`、只读根文件系统且 `/tmp` 为 tmpfs、`/json/version`（`172.28.0.10:9222`）、`/status`，以及使用 `moli fetch` 渲染 `agent_net` 内的本地 HTTP 测试页面（不依赖外部站点）。
 - `multica-edge`：`docker compose run --entrypoint multica` 一次性命令执行、共享 `./data/state/ssh` 挂载、`auth status` 子命令存在性、未登录启动时打印登录指引（不包含 `docker-compose.rootless.yml`）并以非零退出码退出，以及对 `multica` 可执行文件中 Claude 权限参数的参考性扫描。
 - `orca-server`：`orca-ide --version`、共享 `./data/state/ssh` 挂载，以及服务端启动与配对日志输出。
-- `paseo-server` 与本地 `paseo-relay`：一次性 `paseo --version`、`PASEO_HOME=/home/agent/.paseo`、`PASEO_CLI=/home/agent/.local/bin/paseo` 在无全局 `node` 下正常执行、私有 Node 不污染全局 `PATH`、共享 `./data/state/ssh` 挂载、纯空白/超过 72 字节密码或不可写 `PASEO_HOME` 时的拒绝启动守卫、同 `boot_id` 陈旧 PID-1 `paseo.pid` 自动清理恢复、`/api/health`、Web UI HTML、自动生成 `0600` `.generated-password` 且日志不含明文、`/api/status` 鉴权（`401` vs `200`）与三层密码优先级（`PASEO_PASSWORD` > `/run/secrets/paseo_password` > `.generated-password`）、`PASEO_RELAY_ENABLED=false` 默认值、`paseo-relay` 非 root UID `10001` / 只读根文件系统 / 无 `COOKIE` / 未监听 `epmd` 4369 / `/health` & `/ready` & `/metrics`、严格 `paseo_relay_net` 隔离（不可达 `172.28.0.10:9222`、`agent` 无法解析），以及 `paseo-server` → `paseo-relay` 真实 WebSocket 握手（`paseo_relay_active_websockets >= 1`）。
+- `paseo-server` 与本地 `paseo-relay`：一次性 `paseo --version`、`PASEO_HOME=/home/agent/.paseo`、`PASEO_CLI=/home/agent/.local/bin/paseo` 在无全局 `node` 下正常执行、私有 Node 不污染全局 `PATH`、共享 `./data/state/ssh` 挂载、纯空白/超过 72 字节密码或不可写 `PASEO_HOME` 时的拒绝启动守卫、同 `boot_id` 陈旧 PID-1 `paseo.pid` 自动清理恢复、`/api/health`、Web UI HTML、自动生成 `0600` `.generated-password` 且日志不含明文、`/api/status` 鉴权（`401` vs `200`）与三层密码优先级（`PASEO_PASSWORD` > `/run/secrets/paseo_password` > `.generated-password`）、`PASEO_RELAY_ENABLED=false` 默认值、官方 `paseo-relay` 运行时加固（非 root UID `10001`、只读根文件系统、`/tmp` `tmpfs`、`HOME=/tmp`、`RELEASE_TMP=/tmp`、`RELEASE_DISTRIBUTION=none` / `:nonode@nohost`、未监听 `epmd` 4369、`/health` & `/ready` & `/metrics`）、严格 `paseo_relay_net` 隔离（不可达 `172.28.0.10:9222`、`agent` 无法解析），以及 `paseo-server` → `paseo-relay` 真实 WebSocket 握手（`paseo_relay_active_websockets >= 1`）。
 - 独立 `moli`：`examples/moli-standalone/` 独立 `moli_net` 网络与跨网络客户端容器访问（同样执行上述 Distroless 检查）。
 - 公网 `moli-public`：使用真实 `lucaslorentz/caddy-docker-proxy` 容器拉起 `examples/moli-public/`，校验只读根文件系统与仅挂载 `caddy_ext` 网络；实测无 Token / 错误 Bearer 或 Query Token 返回 `401`、合法 Token 携带 `Origin` 头返回 `403`、Bearer 与 Query Token 返回 `200`，以及经 Caddy 的 WebSocket 升级（`?token=` 返回 `101`、携带 `Origin` 返回 `403`、无 Token 返回 `401`）。
 - 公网 `paseo-relay-public`：在同一个真实 `caddy-docker-proxy` 容器后拉起 `examples/paseo-relay/`，校验仅挂载 `caddy_ext` 网络、`/metrics` 返回 `403`、`/health` 与 `/ready` 返回 `200`、携带浏览器 `Origin` 头的 `/ws` 升级返回 `101`，以及 Caddy 剥离 `x-paseo-rerouted` / `x-reroute-target` 内部路由头。
@@ -566,10 +570,9 @@ echo "wss://moli.example.com${WS_PATH}?token=<your-token>"
   - `ghcr.io/<owner>/<repo>/paseo:rootless`（继承 `agent:full-rootless`）
 - 共用：
   - `ghcr.io/<owner>/<repo>/moli:latest`（最新 Rust 无头浏览器）
-  - `ghcr.io/<owner>/<repo>/paseo-relay:latest`（最新 Elixir/OTP 中继）
 
 **手动按需构建：** 进入 **Actions -> Build & Publish Agent Images -> Run workflow**：
-- **`mode: presets`**：刷新预设矩阵，可按需开关 `build_rootless`（默认 `true`）、`build_moli`、`build_multica`、`build_orca`、`build_paseo`、`build_paseo_relay`。
+- **`mode: presets`**：刷新预设矩阵，可按需开关 `build_rootless`（默认 `true`）、`build_moli`、`build_multica`、`build_orca`、`build_paseo`。
 - **`mode: custom`**：选择 `runtime_mode`（`rootful` 或 `rootless`）、自由勾选 Coding Agents 并指定 `custom_tag`，启用的 `multica` / `orca` / `paseo` 子镜像会自动继承 `agent:<custom_tag>` 并发布对应 `<custom_tag>` 与 `<custom_tag>-YYYYMMDD-<run>` 标签。
 
 > **首次推送可见性提示：** 新推送的 GHCR 包默认为 **Private**。CI 内部 Stage 2 拉取已通过 OCI `source` 标签自动授权；如需本地免登录 `docker compose pull`，请在 **Packages -> Package settings** 中将可见性改为 **Public**。

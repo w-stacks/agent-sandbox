@@ -196,19 +196,21 @@ services:
     # pids_limit: 256
     # Distroless 镜像不含 sh/curl，已移除容器内 healthcheck
 
-  # 6. 独立 Paseo WebSocket 中继服务（本地/内网联调用，仅接入独立 paseo_relay_net，不接入 agent_net）
+  # 6. 独立 Paseo WebSocket 中继服务（拉取官方镜像并做运行时加固；仅接入独立 paseo_relay_net，不接入 agent_net）
   paseo-relay:
     profiles: ["paseo-relay"]
-    build:
-      context: .
-      dockerfile: Dockerfile.paseo-relay
-      args:
-        PASEO_RELAY_REF: ${PASEO_RELAY_REF:-main}
-    image: ${PASEO_RELAY_IMAGE:-paseo-relay:local}
+    image: ${PASEO_RELAY_IMAGE:-ghcr.io/getpaseo/paseo-relay:latest}
     container_name: paseo-relay
     restart: unless-stopped
     init: true
+    user: "10001:10001"
     environment:
+      # 官方镜像默认 root 运行、HOME=/app 且开启 Erlang 分布式；此处通过运行时参数强制非 root、只读兼容与单节点模式
+      # 若后续开启多节点集群（RELEASE_DISTRIBUTION=name/sname），务必同时设置高熵 RELEASE_COOKIE（严禁沿用镜像内置静态 COOKIE）
+      HOME: "/tmp"
+      RELEASE_TMP: "/tmp"
+      RELEASE_DISTRIBUTION: "none"
+      ERL_CRASH_DUMP: "/dev/null"
       PASEO_RELAY_HOST: "0.0.0.0"
       PASEO_RELAY_PORT: "4000"
       PASEO_RELAY_ACCEPTORS: "${PASEO_RELAY_ACCEPTORS:-10}"

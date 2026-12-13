@@ -126,9 +126,9 @@ rc_compose config --quiet
 rc_compose "${ALL_PROFILES[@]}" config --quiet
 
 # ==============================================================================
-# Phase 2: Create Host Data Dirs WITHOUT sudo chown & Build All 6 Rootless Images
+# Phase 2: Create Host Data Dirs WITHOUT sudo chown, Build All 5 Rootless Images & Pull Official Relay
 # ==============================================================================
-log "Phase 2: Create Data Dirs (no sudo) & Build All 6 Rootless Stack Images"
+log "Phase 2: Create Data Dirs (no sudo), Build All 5 Rootless Stack Images & Pull Official paseo-relay"
 
 mkdir -p data/workspace data/mise data/mise-cache \
     data/state/gemini data/state/claude data/state/codex data/state/goose \
@@ -137,7 +137,8 @@ mkdir -p data/workspace data/mise data/mise-cache \
 chmod 775 data/state/ssh
 
 rc_compose "${ALL_PROFILES[@]}" build
-echo "[OK] All 6 images built under Rootless Docker (:rootless-local + moli + paseo-relay)"
+rc_compose --profile paseo-relay pull paseo-relay
+echo "[OK] All 5 images built (:rootless-local + moli) and official paseo-relay pulled under Rootless Docker"
 
 # ==============================================================================
 # Phase 2b: Legacy Data Migration, Rootful-Image Warning & Codex Symlink Migration
@@ -660,7 +661,9 @@ test "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' paseo-relay)" = "true
     || fail "paseo-relay must have read-only rootfs under Rootless Docker"
 test "$(docker inspect -f '{{.Config.User}}' paseo-relay)" = "10001:10001" \
     || fail "paseo-relay expected user 10001:10001 under Rootless Docker"
-echo "[OK] paseo-relay verified under Rootless Docker (read-only rootfs, uid=10001, reused via extends)"
+docker exec paseo-relay sh -c 'test "$(id -u)" = "10001" && test "${RELEASE_DISTRIBUTION}" = "none"' \
+    || fail "paseo-relay runtime UID/RELEASE_DISTRIBUTION check failed under Rootless Docker"
+echo "[OK] paseo-relay verified under Rootless Docker (official image, read-only rootfs, uid=10001, reused via extends)"
 
 # Live handshake under Rootless Docker: verify dual-bridge (agent_net + paseo_relay_net) connectivity
 PASEO_RELAY_ENABLED=true \

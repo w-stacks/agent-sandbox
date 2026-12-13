@@ -50,10 +50,6 @@ on:
         description: "基于底座增量构建 paseo 子镜像"
         type: boolean
         default: true
-      build_paseo_relay:
-        description: "构建独立 paseo-relay 中继镜像"
-        type: boolean
-        default: true
       install_build_tools:
         description: "[custom] 安装 C/C++ 编译工具链 (build-essential)"
         type: boolean
@@ -149,62 +145,6 @@ jobs:
         with:
           context: .
           file: ./Dockerfile.moli
-          platforms: linux/amd64,linux/arm64
-          push: true
-          pull: true
-          no-cache: ${{ github.event_name == 'schedule' || inputs.force_no_cache == true }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-
-  # ============================================================================
-  # Stage 1D: 独立 Paseo WebSocket 中继镜像 (getpaseo/paseo-relay，Rootful 与 Rootless 共用)
-  # ============================================================================
-  build-paseo-relay:
-    needs: [functional-tests]
-    if: |
-      always() && !cancelled() &&
-      (needs.functional-tests.result == 'success' || needs.functional-tests.result == 'skipped') &&
-      (github.event_name == 'schedule' || inputs.build_paseo_relay == true)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v4
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Prepare image metadata
-        id: meta
-        env:
-          REPO_RAW: ${{ github.repository }}
-          RUN_NUM: ${{ github.run_number }}
-        run: |
-          REPO=$(echo "${REPO_RAW}" | tr '[:upper:]' '[:lower:]')
-          BUILD_DATE=$(date -u +%Y%m%d)
-          {
-            echo "tags<<EOF"
-            echo "${REGISTRY}/${REPO}/paseo-relay:latest"
-            echo "${REGISTRY}/${REPO}/paseo-relay:${BUILD_DATE}-${RUN_NUM}"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Build and push paseo-relay
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: ./Dockerfile.paseo-relay
           platforms: linux/amd64,linux/arm64
           push: true
           pull: true
