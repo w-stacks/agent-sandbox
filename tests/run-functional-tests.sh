@@ -562,6 +562,20 @@ docker compose --profile paseo run --rm -T --no-deps --entrypoint sh paseo-serve
     printf "%s" "${PATH}" | grep -qv "paseo-runtime"
     "${PASEO_CLI}" --version >/dev/null
 ' || fail "paseo-server PASEO_HOME / PASEO_CLI / PATH isolation check failed"
+
+# Offline Paseo Hub CLI surface check (verify expected subcommands without external network calls)
+set +e
+PASEO_HUB_HELP="$(docker compose --profile paseo run --rm -T --no-deps --entrypoint paseo paseo-server hub --help 2>&1)"
+PASEO_HUB_HELP_RC=$?
+set -e
+[ "${PASEO_HUB_HELP_RC}" -eq 0 ] \
+    || { echo "${PASEO_HUB_HELP}"; fail "paseo hub --help exited non-zero (rc=${PASEO_HUB_HELP_RC})"; }
+for subcmd in login init connect status disconnect permissions logout; do
+    printf '%s\n' "${PASEO_HUB_HELP}" | grep -qw "${subcmd}" \
+        || { echo "${PASEO_HUB_HELP}"; fail "paseo hub --help missing expected subcommand '${subcmd}'"; }
+done
+echo "[OK] paseo hub --help lists all documented subcommands (login, init, connect, status, disconnect, permissions, logout)"
+
 docker compose --profile paseo run --rm --no-deps -T --entrypoint sh paseo-server -c 'test -f "${HOME}/.ssh/ci_test_key.pub"'
 echo "[OK] paseo-server shares persisted ./data/state/ssh and isolates PASEO_CLI=/home/agent/.local/bin/paseo"
 docker compose exec -T agent sh -c 'rm -f "${HOME}/.ssh/ci_test_key" "${HOME}/.ssh/ci_test_key.pub" "${HOME}/.ssh/config" "${HOME}/.ssh/known_hosts"'
@@ -646,6 +660,22 @@ assert_http_code "Paseo /api/status (auto-generated password)" "200" \
 jq -e '.passwordConfigured == true' /tmp/ci-resp.body >/dev/null \
     || fail "Paseo /api/status did not report passwordConfigured=true"
 
+# Local-daemon paseo hub status via exec under .generated-password (verifies local-credential auth when PASEO_PASSWORD="" in exec env)
+set +e
+PASEO_HUB_STATUS_OUT="$(timeout 30 docker compose --profile paseo exec -T paseo-server paseo hub status 2>&1)"
+PASEO_HUB_STATUS_RC=$?
+set -e
+summary_block "paseo-server offline paseo hub status (generated password)" "${PASEO_HUB_STATUS_OUT}"
+[ "${PASEO_HUB_STATUS_RC}" -eq 0 ] \
+    || { echo "${PASEO_HUB_STATUS_OUT}"; fail "paseo hub status failed under .generated-password (rc=${PASEO_HUB_STATUS_RC})"; }
+printf '%s\n' "${PASEO_HUB_STATUS_OUT}" | grep -q "not_connected" \
+    || { echo "${PASEO_HUB_STATUS_OUT}"; fail "paseo hub status did not report not_connected under .generated-password"; }
+if printf '%s\n' "${PASEO_HUB_STATUS_OUT}" | grep -qE "AUTH_REQUIRED|AUTH_FAILED|DAEMON_UNREACHABLE|Error:"; then
+    echo "${PASEO_HUB_STATUS_OUT}"
+    fail "paseo hub status emitted auth/daemon error under .generated-password"
+fi
+echo "[OK] paseo-server exec paseo hub status verified under .generated-password (not_connected via local-credential)"
+
 # Verify /run/secrets/paseo_password overrides .generated-password, and explicit PASEO_PASSWORD overrides both
 PASEO_SECRET_PW="ci-secret-file-paseo-password-777"
 printf '%s\n' "${PASEO_SECRET_PW}" | sudo tee /tmp/ci-paseo-secret >/dev/null
@@ -665,6 +695,23 @@ assert_http_code "Paseo /api/status (generated pw rejected under secret)" "401" 
     -H "Authorization: Bearer ${GEN_PW}" "http://127.0.0.1:6767/api/status"
 assert_http_code "Paseo /api/status (/run/secrets/paseo_password accepted)" "200" \
     -H "Authorization: Bearer ${PASEO_SECRET_PW}" "http://127.0.0.1:6767/api/status"
+
+# Local-daemon paseo hub status via exec under /run/secrets/paseo_password (also has PASEO_PASSWORD="" in exec env)
+set +e
+PASEO_HUB_SECRET_STATUS_OUT="$(timeout 30 docker compose -f docker-compose.yml -f /tmp/ci-paseo-secret.compose.yml \
+    --profile paseo exec -T paseo-server paseo hub status 2>&1)"
+PASEO_HUB_SECRET_STATUS_RC=$?
+set -e
+summary_block "paseo-server offline paseo hub status (/run/secrets/paseo_password)" "${PASEO_HUB_SECRET_STATUS_OUT}"
+[ "${PASEO_HUB_SECRET_STATUS_RC}" -eq 0 ] \
+    || { echo "${PASEO_HUB_SECRET_STATUS_OUT}"; fail "paseo hub status failed under /run/secrets/paseo_password (rc=${PASEO_HUB_SECRET_STATUS_RC})"; }
+printf '%s\n' "${PASEO_HUB_SECRET_STATUS_OUT}" | grep -q "not_connected" \
+    || { echo "${PASEO_HUB_SECRET_STATUS_OUT}"; fail "paseo hub status did not report not_connected under /run/secrets/paseo_password"; }
+if printf '%s\n' "${PASEO_HUB_SECRET_STATUS_OUT}" | grep -qE "AUTH_REQUIRED|AUTH_FAILED|DAEMON_UNREACHABLE|Error:"; then
+    echo "${PASEO_HUB_SECRET_STATUS_OUT}"
+    fail "paseo hub status emitted auth/daemon error under /run/secrets/paseo_password"
+fi
+echo "[OK] paseo-server exec paseo hub status verified under /run/secrets/paseo_password (not_connected via local-credential)"
 
 PASEO_OVERRIDE_PW="ci-explicit-paseo-password-999"
 PASEO_PASSWORD="${PASEO_OVERRIDE_PW}" docker compose -f docker-compose.yml -f /tmp/ci-paseo-secret.compose.yml \

@@ -612,6 +612,17 @@ PASEO_CLI_VAL="$(rc_compose --profile paseo run --rm --no-deps -T --entrypoint s
 test "${PASEO_CLI_VAL}" = "/root/.local/bin/paseo" \
     || fail "Expected PASEO_CLI=/root/.local/bin/paseo in :rootless image, got '${PASEO_CLI_VAL}'"
 rc_compose --profile paseo run --rm -T --no-deps --entrypoint paseo paseo-server --version
+set +e
+PASEO_HUB_HELP="$(rc_compose --profile paseo run --rm -T --no-deps --entrypoint paseo paseo-server hub --help 2>&1)"
+PASEO_HUB_HELP_RC=$?
+set -e
+[ "${PASEO_HUB_HELP_RC}" -eq 0 ] \
+    || { echo "${PASEO_HUB_HELP}"; fail "paseo hub --help exited non-zero under Rootless Docker (rc=${PASEO_HUB_HELP_RC})"; }
+for subcmd in login init connect status disconnect permissions logout; do
+    printf '%s\n' "${PASEO_HUB_HELP}" | grep -qw "${subcmd}" \
+        || { echo "${PASEO_HUB_HELP}"; fail "paseo hub --help missing expected subcommand '${subcmd}' under Rootless Docker"; }
+done
+echo "[OK] paseo-server (:rootless) paseo hub --help lists all documented subcommands"
 rc_compose --profile paseo run --rm --no-deps -T --entrypoint sh paseo-server -c 'test -x "${PASEO_CLI}" && test -f /root/.ssh/rootless_test_key.pub'
 echo "[OK] paseo-server (:rootless) shares persisted ./data/state/ssh and uses PASEO_HOME=/root/.paseo & PASEO_CLI=/root/.local/bin/paseo"
 rm -f data/state/ssh/rootless_test_key data/state/ssh/rootless_test_key.pub data/state/ssh/config data/state/ssh/known_hosts
@@ -640,6 +651,22 @@ test -n "${GEN_PW}" || fail "${GEN_PW_FILE} is empty"
 curl -sf -H "Authorization: Bearer ${GEN_PW}" http://127.0.0.1:6767/api/status \
     | jq -e '.passwordConfigured == true' >/dev/null \
     || fail "paseo-server /api/status auth failed with host-read generated password under Rootless Docker"
+
+# Local-daemon paseo hub status via exec under Rootless Docker (call docker compose directly under timeout, never rc_compose; AGENTS.md #14)
+set +e
+RC_PASEO_HUB_STATUS_OUT="$(timeout 30 docker compose -f docker-compose.rootless.yml --profile paseo exec -T paseo-server paseo hub status 2>&1)"
+RC_PASEO_HUB_STATUS_RC=$?
+set -e
+summary_block "rootless paseo-server offline paseo hub status" "${RC_PASEO_HUB_STATUS_OUT}"
+[ "${RC_PASEO_HUB_STATUS_RC}" -eq 0 ] \
+    || { echo "${RC_PASEO_HUB_STATUS_OUT}"; fail "paseo hub status failed under Rootless Docker (rc=${RC_PASEO_HUB_STATUS_RC})"; }
+printf '%s\n' "${RC_PASEO_HUB_STATUS_OUT}" | grep -q "not_connected" \
+    || { echo "${RC_PASEO_HUB_STATUS_OUT}"; fail "paseo hub status did not report not_connected under Rootless Docker"; }
+if printf '%s\n' "${RC_PASEO_HUB_STATUS_OUT}" | grep -qE "AUTH_REQUIRED|AUTH_FAILED|DAEMON_UNREACHABLE|Error:"; then
+    echo "${RC_PASEO_HUB_STATUS_OUT}"
+    fail "paseo hub status emitted auth/daemon error under Rootless Docker"
+fi
+echo "[OK] paseo-server (:rootless) exec paseo hub status verified (not_connected via local-credential)"
 
 BAD_PASEO_OWNERS="$(find data/state/paseo -mindepth 1 \( ! -uid "${HOST_UID}" -o ! -gid "${HOST_GID}" \) 2>/dev/null || true)"
 test -z "${BAD_PASEO_OWNERS}" \

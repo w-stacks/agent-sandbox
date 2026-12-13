@@ -320,7 +320,13 @@ services:
    ```
 3. 将配对链接粘贴至 Orca Desktop（`Settings -> Remote Orca Servers -> Add server`）。
 
-### 6. 运行 Paseo 服务端与 Paseo Relay
+### 6. 运行 Paseo 服务端、Relay 与 Hub
+
+| 组件 | 角色 | 状态属性 | 在 `agent-sandbox` 中的部署位置 | 依赖关系 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Paseo 服务端** | 在 `/workspace` 内执行 Coding Agents 并提供本地 Web UI 的守护进程 | 有状态（`./data/state/paseo`） | 主栈（`--profile paseo`，Rootful 与 Rootless） | 无（继承 `agent` 底座） |
+| **Paseo Relay** | 供 NAT/防火墙后的手机、桌面与 Web 客户端远程接入的可选 E2EE 中继 | 无状态（`read_only: true`） | 本地 `--profile paseo-relay` 或 `examples/paseo-relay/` | 对 `paseo-server` 可选 |
+| **Paseo Hub** | 承接外部 Webhook、定时任务与团队共享运行历史的多机控制面 | 有状态（PostgreSQL + 认证凭据） | **外部独立部署**（参见 [`getpaseo/hub`](https://github.com/getpaseo/hub)，本仓库不内置） | 独立于 Relay；`paseo-server` 经 HTTPS/WSS 主动出站直连 |
 
 #### 6.1 Paseo 服务端（`--profile paseo`）
 
@@ -370,6 +376,44 @@ PASEO_RELAY_USE_TLS=false
 - Caddy 的 `0_handle` 拦截 `/metrics`（返回 `HTTP 403`），避免泄露连接数与 BEAM 节点状态。
 - Caddy 的 `1_handle` 为 `/ws`、`/health`、`/ready` 提供 HTTPS/WSS 反代，并剥离客户端可能伪造的 `x-paseo-rerouted`、`x-reroute-target` 请求头（不拦截 `Origin`，浏览器 Web 客户端需要该请求头，且载荷为端到端加密、无 Cookie 鉴权）。
 - `paseo-relay` 本身不校验调用方身份，请通过容器 CPU/内存限额以及 `PASEO_RELAY_ACCEPTORS` / `PASEO_RELAY_CONNECTIONS_PER_ACCEPTOR` / `PASEO_RELAY_INGRESS_BUDGET_BYTES` 控制资源占用。
+
+#### 6.4 将 Paseo 服务端接入外部 Paseo Hub
+
+[Paseo Hub](https://github.com/getpaseo/hub) 是基于 PostgreSQL 的有状态控制面，用于在多台机器上通过外部事件、定时任务和 Webhook（GitHub、Linear、Slack、Discord）启动 Coding Agent 并与团队共享运行历史。为使 `agent-sandbox` 保持聚焦于单机开发工作站与无状态边缘组件，Paseo Hub 保持外部独立部署（不自建镜像，也不纳入 `docker-compose*.yml` 或 `examples/`）。`paseo-server` 会在保持 `PASEO_RELAY_ENABLED=false` 的前提下直接出站通过 HTTPS/WSS 连接外部 Hub。
+
+1. **多机唯一主机名：** 两套 Compose 文件默认使用 `hostname: ${CUSTOM_HOSTNAME:-agent-dev-node01}-paseo`。多机接入前请在各宿主机 `.env` 中设置不同的 `CUSTOM_HOSTNAME` 并重建容器（`up -d --force-recreate paseo-server`），避免在 Hub 中产生 daemon slug 冲突。
+2. **向运行中的守护进程发起无头注册（避免密钥进命令历史）：** 对运行中的 `paseo-server` 容器使用 `docker compose exec`（与离线一次性命令 `run --rm --no-deps --entrypoint paseo ... --version` 不同，Hub 注册作用于运行中守护进程，并在三层密码模式下自动通过 `${PASEO_HOME}/local-credential` 完成本地认证）。通过 `read -rs` 读入并以无内联值的 `-e PASEO_HUB_API_KEY` 临时传入，避免密钥进入命令历史或共享 `.env`：
+   ```bash
+   # 静默读取组织级 API Key，并仅传递变量名给 exec
+   read -rs -p "PASEO_HUB_API_KEY: " PASEO_HUB_API_KEY && echo
+   export PASEO_HUB_API_KEY
+
+   # Rootful Docker
+   docker compose --profile paseo exec -e PASEO_HUB_API_KEY paseo-server \
+     paseo hub connect https://hub.example.com
+
+   # Rootless Docker
+   docker compose -f docker-compose.rootless.yml --profile paseo exec -e PASEO_HUB_API_KEY paseo-server \
+     paseo hub connect https://hub.example.com
+
+   unset PASEO_HUB_API_KEY
+   ```
+   守护进程会用 API Key 换取一次性注册令牌，并在 `./data/state/paseo/hub-relationship.json` 中仅持久化可吊销的单机关系凭据（容器重建后自动保留）。
+3. **授予远端执行权限、查看状态与断开连接：** `paseo hub connect` 仅注册机器身份（`hub.execute` 默认关闭为 `no`）。需显式授权后，外部 Webhook 或定时任务才可触发 Agent（也可直接在 `connect` 时附加 `--permission hub.execute`）：
+   ```bash
+   # Rootless Docker 下请为以下每条命令加上 `-f docker-compose.rootless.yml`
+   docker compose --profile paseo exec paseo-server paseo hub permissions grant hub.execute
+   docker compose --profile paseo exec paseo-server paseo hub status
+
+   # 后续按需收回执行权限或断开连接
+   docker compose --profile paseo exec paseo-server paseo hub permissions revoke hub.execute
+   docker compose --profile paseo exec paseo-server paseo hub disconnect   # Hub 不可达时加 --force
+   ```
+
+> **安全与运维注意事项：**
+> - **密钥隔离：** 严禁将 `PASEO_HUB_API_KEY` 写入根目录共享 `.env`（`&common-runtime` 会把根目录 `.env` 注入 `agent`、`multica-edge`、`orca-server` 与 `paseo-server` 全部 4 个服务）。
+> - **Rootless 无人值守 Claude 任务：** 在 `docker-compose.rootless.yml` 下请在 `.env` 中设置 `IS_SANDBOX=1`，避免 Hub 触发的 Claude Code 因 UID 0 限制被拒绝执行。
+> - **自托管上游 Hub 加固：** 切勿将上游 [`getpaseo/hub`](https://github.com/getpaseo/hub) 的示例 `compose.yml` 带着默认 `POSTGRES_PASSWORD=paseo`、直曝 3000 端口或开放注册直接暴露公网；请经反向代理终结 HTTPS、将 PostgreSQL 放入内部隔离网络、更换高强度密钥并关闭公开注册。
 
 ### 7. 使用 `moli` 无头浏览器
 
@@ -536,7 +580,7 @@ echo "wss://moli.example.com${WS_PATH}?token=<your-token>"
 - 内部 Distroless `moli`：UID `65532`/`nonroot`、不存在 `/bin/sh`、只读根文件系统且 `/tmp` 为 tmpfs、`/json/version`（`172.28.0.10:9222`）、`/status`，以及使用 `moli fetch` 渲染 `agent_net` 内的本地 HTTP 测试页面（不依赖外部站点）。
 - `multica-edge`：`docker compose run --entrypoint multica` 一次性命令执行、共享 `./data/state/ssh` 挂载、`auth status` 子命令存在性、未登录启动时打印登录指引（不包含 `docker-compose.rootless.yml`）并以非零退出码退出，以及对 `multica` 可执行文件中 Claude 权限参数的参考性扫描。
 - `orca-server`：`orca-ide --version`、共享 `./data/state/ssh` 挂载，以及服务端启动与配对日志输出。
-- `paseo-server` 与本地 `paseo-relay`：一次性 `paseo --version`、`PASEO_HOME=/home/agent/.paseo`、`PASEO_CLI=/home/agent/.local/bin/paseo` 在无全局 `node` 下正常执行、私有 Node 不污染全局 `PATH`、共享 `./data/state/ssh` 挂载、纯空白/超过 72 字节密码或不可写 `PASEO_HOME` 时的拒绝启动守卫、同 `boot_id` 陈旧 PID-1 `paseo.pid` 自动清理恢复、`/api/health`、Web UI HTML、自动生成 `0600` `.generated-password` 且日志不含明文、`/api/status` 鉴权（`401` vs `200`）与三层密码优先级（`PASEO_PASSWORD` > `/run/secrets/paseo_password` > `.generated-password`）、`PASEO_RELAY_ENABLED=false` 默认值、官方 `paseo-relay` 运行时加固（非 root UID `10001`、只读根文件系统、`/tmp` `tmpfs`、`HOME=/tmp`、`RELEASE_TMP=/tmp`、`RELEASE_DISTRIBUTION=none` / `:nonode@nohost`、未监听 `epmd` 4369、`/health` & `/ready` & `/metrics`）、严格 `paseo_relay_net` 隔离（不可达 `172.28.0.10:9222`、`agent` 无法解析），以及 `paseo-server` → `paseo-relay` 真实 WebSocket 握手（`paseo_relay_active_websockets >= 1`）。
+- `paseo-server` 与本地 `paseo-relay`：一次性 `paseo --version`、离线 `paseo hub --help`（退出码 `0` 且列出 `login`/`init`/`connect`/`status`/`disconnect`/`permissions`/`logout`）、`PASEO_HOME=/home/agent/.paseo`、`PASEO_CLI=/home/agent/.local/bin/paseo` 在无全局 `node` 下正常执行、私有 Node 不污染全局 `PATH`、共享 `./data/state/ssh` 挂载、纯空白/超过 72 字节密码或不可写 `PASEO_HOME` 时的拒绝启动守卫、同 `boot_id` 陈旧 PID-1 `paseo.pid` 自动清理恢复、`/api/health`、Web UI HTML、自动生成 `0600` `.generated-password` 且日志不含明文、`/api/status` 鉴权（`401` vs `200`）与三层密码优先级（`PASEO_PASSWORD` > `/run/secrets/paseo_password` > `.generated-password`）、本地守护进程 `exec ... paseo hub status`（在 `.generated-password` 与 `/run/secrets/paseo_password` 下经 `local-credential` 返回 `not_connected`；CI 不执行外部 Paseo Hub 实连）、`PASEO_RELAY_ENABLED=false` 默认值、官方 `paseo-relay` 运行时加固（非 root UID `10001`、只读根文件系统、`/tmp` `tmpfs`、`HOME=/tmp`、`RELEASE_TMP=/tmp`、`RELEASE_DISTRIBUTION=none` / `:nonode@nohost`、未监听 `epmd` 4369、`/health` & `/ready` & `/metrics`）、严格 `paseo_relay_net` 隔离（不可达 `172.28.0.10:9222`、`agent` 无法解析），以及 `paseo-server` → `paseo-relay` 真实 WebSocket 握手（`paseo_relay_active_websockets >= 1`）。
 - 独立 `moli`：`examples/moli-standalone/` 独立 `moli_net` 网络与跨网络客户端容器访问（同样执行上述 Distroless 检查）。
 - 公网 `moli-public`：使用真实 `lucaslorentz/caddy-docker-proxy` 容器拉起 `examples/moli-public/`，校验只读根文件系统与仅挂载 `caddy_ext` 网络；实测无 Token / 错误 Bearer 或 Query Token 返回 `401`、合法 Token 携带 `Origin` 头返回 `403`、Bearer 与 Query Token 返回 `200`，以及经 Caddy 的 WebSocket 升级（`?token=` 返回 `101`、携带 `Origin` 返回 `403`、无 Token 返回 `401`）。
 - 公网 `paseo-relay-public`：在同一个真实 `caddy-docker-proxy` 容器后拉起 `examples/paseo-relay/`，校验仅挂载 `caddy_ext` 网络、`/metrics` 返回 `403`、`/health` 与 `/ready` 返回 `200`、携带浏览器 `Origin` 头的 `/ws` 升级返回 `101`，以及 Caddy 剥离 `x-paseo-rerouted` / `x-reroute-target` 内部路由头。
@@ -549,7 +593,7 @@ echo "wss://moli.example.com${WS_PATH}?token=<your-token>"
 - `/root` 原生可写与双向属主一致：`HOME=/root`、`/etc/passwd` 匹配 `:/root:/usr/bin/zsh`、`/home/agent` 为指向 `/root` 的软链、`/root` 与 `/root/.local/bin` 在 `cap_drop: [ALL]` 下归属 `0:0` 且可直接创建/执行自定义工具与写入 `/root/.local/share`、`/root/.config`，容器 ↔ 宿主机编辑/`git`/删除、`/root/.ssh` 重建持久化与宿主机属主一致、权限自动收敛与 `:ro` 挂载无误告警、`GIT_AUTHOR_*`/`GIT_COMMITTER_*` 生效提交与误配置告警、`zsh` 启动无需 `ZSH_DISABLE_COMPFIX` 且无权限/compfix 警告、全部 5 个 Coding Agent CLI，以及 Distroless `moli` fetch。
 - `AGENT_MEMORY=4G` / `AGENT_CPUS=2.0` 实际生效（容器内 `memory.max` / `cpu.max`）。
 - `agent`、`multica-edge` 与 `paseo-server` 中的 Claude Code：不再强制 `DISABLE_AUTOUPDATER`、默认触发 root 限制、设置 `IS_SANDBOX=1` 后解除，以及入口脚本的 `NOTICE` 提示。
-- 全部 4 个 `:rootless` 镜像（`agent` / `multica-edge` / `orca-server` / `paseo-server`）下 `/root`、`/usr/local`、`/opt` 全量文件归属 `0:0`；`multica-edge`（`:rootless`，归属 `0:0` 且不在 `/home/agent` 下，共享 `./data/state/ssh`）通过 `uid_map` 守卫并打印包含 `-f docker-compose.rootless.yml` 的登录指引；`orca-server`（`ORCA_USER_DATA_PATH=/root/.config/orca`，共享 `./data/state/ssh`）正常启动且其状态文件属于宿主机用户；`paseo-server`（`PASEO_HOME=/root/.paseo`、`PASEO_CLI=/root/.local/bin/paseo`，共享 `./data/state/ssh`）正常启动且状态文件（含 `.generated-password`）属于宿主机用户；`paseo-relay`（通过 `extends` 复用、UID `10001`、只读根文件系统）正常运行，并与 `paseo-server` 在 Rootless Docker 下完成实时 WebSocket 握手。
+- 全部 4 个 `:rootless` 镜像（`agent` / `multica-edge` / `orca-server` / `paseo-server`）下 `/root`、`/usr/local`、`/opt` 全量文件归属 `0:0`；`multica-edge`（`:rootless`，归属 `0:0` 且不在 `/home/agent` 下，共享 `./data/state/ssh`）通过 `uid_map` 守卫并打印包含 `-f docker-compose.rootless.yml` 的登录指引；`orca-server`（`ORCA_USER_DATA_PATH=/root/.config/orca`，共享 `./data/state/ssh`）正常启动且其状态文件属于宿主机用户；`paseo-server`（`PASEO_HOME=/root/.paseo`、`PASEO_CLI=/root/.local/bin/paseo`、离线 `paseo hub --help`、无外部 Hub 请求的本地 `exec ... paseo hub status` 经 `local-credential` 返回 `not_connected`、共享 `./data/state/ssh`）正常启动且状态文件（含 `.generated-password`）属于宿主机用户；`paseo-relay`（通过 `extends` 复用、UID `10001`、只读根文件系统）正常运行，并与 `paseo-server` 在 Rootless Docker 下完成实时 WebSocket 握手。
 
 ### 2. 自动定时与手动多架构构建（`.github/workflows/build-images.yml`）
 
@@ -585,3 +629,4 @@ echo "wss://moli.example.com${WS_PATH}?token=<your-token>"
 - **内部端口不暴露：** 严禁将内部 `moli` 的 `9222` 端口映射到宿主机；`orca-server` 与 `paseo-server` 仅应通过 Tailscale、WireGuard、可信内网或 SSH 隧道访问（公网远程接入 Paseo 请使用独立的 `examples/paseo-relay/` DMZ 栈）。
 - **最小化宿主机挂载：** 默认仅挂载专用的 `./data/workspace` 与 `./data/state/*`（含独立隔离的 `./data/state/ssh`），避免直接挂载宿主机 `$HOME` 或个人 `~/.ssh`，除非明确接受在 override 中向容器内 Agent 暴露宿主机密钥的安全取舍。
 - **及时提交代码：** Coding Agents 对 `/workspace` 拥有读写与命令执行权限，请保持工作区变更受 Git 跟踪。
+- **隔离服务专用凭据：** 切勿将组织级令牌（例如 `PASEO_HUB_API_KEY`）写入根目录共享 `.env`（`&common-runtime` 会将其注入全部 4 个 agent 服务）；一次性注册密钥应通过 `exec -e <VAR>`（不写内联值）临时传递，持久化专用密钥应通过单服务 override 隔离。
