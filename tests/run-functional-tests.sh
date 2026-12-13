@@ -683,7 +683,7 @@ echo "[OK] Paseo Server stale PID recovery, 3-tier password precedence, Web UI a
 
 # Local paseo-relay hardening, endpoints & isolated network (paseo_relay_net only, NOT agent_net)
 docker compose --profile paseo-relay up -d paseo-relay
-wait_http "paseo-relay /health" "http://127.0.0.1:4000/health" 45
+wait_http "paseo-relay /ready" "http://127.0.0.1:4000/ready" 45
 assert_hardened_relay paseo-relay
 
 test "$(curl -sf http://127.0.0.1:4000/health)" = '{"status":"ok"}' \
@@ -766,11 +766,11 @@ public_compose up -d
 PROXY_READY=false
 CODE="none"
 for _ in $(seq 1 45); do
-    CODE="$(curl -s -o /dev/null -w '%{http_code}' \
+    CODE="$(curl -s -o /tmp/ci-resp.body -w '%{http_code}' \
         -H "Host: moli.localhost" \
         -H "Authorization: Bearer ${MOLI_PUBLIC_TOKEN}" \
         "${PROXY_BASE}/json/version" || true)"
-    if [ "${CODE}" = "200" ]; then
+    if [ "${CODE}" = "200" ] && jq -e '.webSocketDebuggerUrl | length > 0' /tmp/ci-resp.body >/dev/null 2>&1; then
         PROXY_READY=true
         break
     fi
@@ -846,20 +846,26 @@ log "Phase 7b: Public Paseo Relay + caddy-docker-proxy DMZ"
 
 relay_public_compose up -d
 
+# Note: Caddy's :80 listener is already open from Phase 7 (moli.localhost) and returns an empty-body
+# HTTP 200 for unmatched Host headers before caddy-docker-proxy reloads relay.localhost.
+# Always verify the exact upstream /ready JSON body so we wait for both Caddy reload and BEAM startup.
 RELAY_PROXY_READY=false
 RELAY_PROXY_CODE="none"
+RELAY_PROXY_BODY=""
 for _ in $(seq 1 45); do
-    RELAY_PROXY_CODE="$(curl -s -o /dev/null -w '%{http_code}' \
-        -H "Host: relay.localhost" "${PROXY_BASE}/health" || true)"
-    if [ "${RELAY_PROXY_CODE}" = "200" ]; then
+    RELAY_PROXY_CODE="$(curl -s -o /tmp/ci-resp.body -w '%{http_code}' \
+        -H "Host: relay.localhost" "${PROXY_BASE}/ready" || true)"
+    RELAY_PROXY_BODY="$(cat /tmp/ci-resp.body 2>/dev/null || true)"
+    if [ "${RELAY_PROXY_CODE}" = "200" ] && [ "${RELAY_PROXY_BODY}" = '{"status":"ready"}' ]; then
         RELAY_PROXY_READY=true
         break
     fi
     sleep 1
 done
 if [ "${RELAY_PROXY_READY}" != "true" ]; then
+    echo "Last /ready response: HTTP ${RELAY_PROXY_CODE}, body='${RELAY_PROXY_BODY}'"
     docker exec "${CADDY_CONTAINER}" cat /config/caddy/Caddyfile.autosave 2>/dev/null || true
-    fail "caddy-docker-proxy did not become ready for relay.localhost (last HTTP ${RELAY_PROXY_CODE})"
+    fail "caddy-docker-proxy + paseo-relay-public did not become ready for relay.localhost (last HTTP ${RELAY_PROXY_CODE})"
 fi
 
 assert_hardened_relay paseo-relay-public

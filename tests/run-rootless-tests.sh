@@ -649,13 +649,13 @@ echo "[OK] paseo-server (:rootless) verified under Rootless Docker with matching
 rc_compose --profile paseo-relay up -d paseo-relay
 RELAY_READY=false
 for _ in $(seq 1 45); do
-    if [ "$(curl -sf http://127.0.0.1:4000/health 2>/dev/null || true)" = '{"status":"ok"}' ]; then
+    if [ "$(curl -sf http://127.0.0.1:4000/ready 2>/dev/null || true)" = '{"status":"ready"}' ]; then
         RELAY_READY=true
         break
     fi
     sleep 1
 done
-test "${RELAY_READY}" = "true" || fail "paseo-relay did not become healthy under Rootless Docker"
+test "${RELAY_READY}" = "true" || fail "paseo-relay did not become ready under Rootless Docker"
 test "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' paseo-relay)" = "true" \
     || fail "paseo-relay must have read-only rootfs under Rootless Docker"
 test "$(docker inspect -f '{{.Config.User}}' paseo-relay)" = "10001:10001" \
