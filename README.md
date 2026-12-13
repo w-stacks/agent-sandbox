@@ -320,7 +320,13 @@ services:
    ```
 3. Paste the pairing link into Orca Desktop (`Settings -> Remote Orca Servers -> Add server`).
 
-### 6. Running Paseo Server & Paseo Relay
+### 6. Running Paseo Server, Relay & Hub
+
+| Component | Role | Statefulness | Where It Runs in `agent-sandbox` | Depends On |
+| :--- | :--- | :--- | :--- | :--- |
+| **Paseo Server** | Local daemon that executes coding agents inside `/workspace` and serves local Web UI | Stateful (`./data/state/paseo`) | Main stack (`--profile paseo`, Rootful & Rootless) | None (built on `agent`) |
+| **Paseo Relay** | Optional E2EE WebSocket relay for mobile/desktop/web clients behind NAT/firewalls | Stateless (`read_only: true`) | Local `--profile paseo-relay` or `examples/paseo-relay/` | Optional for `paseo-server` |
+| **Paseo Hub** | Multi-machine control plane for webhooks, schedules, and shared team run history | Stateful (PostgreSQL + auth/secrets) | **External** (deploy from [`getpaseo/hub`](https://github.com/getpaseo/hub); not bundled here) | Independent of Relay; `paseo-server` connects outbound over HTTPS/WSS |
 
 #### 6.1 Paseo Server (`--profile paseo`)
 
@@ -370,6 +376,44 @@ For public internet remote access, deploy [`examples/paseo-relay/`](./examples/p
 - Caddy's `0_handle` blocks `/metrics` (`HTTP 403`) so operational telemetry is not exposed.
 - Caddy's `1_handle` proxies `/ws`, `/health`, and `/ready` over HTTPS/WSS while stripping client-supplied `x-paseo-rerouted` and `x-reroute-target` headers (`Origin` is allowed because browser Web clients require it and payloads are E2EE).
 - `paseo-relay` does not authenticate callers; rely on container CPU/memory limits and `PASEO_RELAY_ACCEPTORS` / `PASEO_RELAY_CONNECTIONS_PER_ACCEPTOR` / `PASEO_RELAY_INGRESS_BUDGET_BYTES` to cap resource use.
+
+#### 6.4 Connecting Paseo Server to an External Paseo Hub
+
+[Paseo Hub](https://github.com/getpaseo/hub) is a stateful, PostgreSQL-backed control plane for triggering coding agents across multiple machines from external events, recurring schedules, and webhooks (GitHub, Linear, Slack, Discord) with shared team run history. To keep `agent-sandbox` focused on developer workstations and stateless edge companions, Paseo Hub is intentionally kept external (not self-built and not bundled in `docker-compose*.yml` or `examples/`). `paseo-server` connects outbound directly to Hub over HTTPS/WSS while keeping `PASEO_RELAY_ENABLED=false`.
+
+1. **Unique hostname per machine (multi-machine setups):** Both Compose files default to `hostname: ${CUSTOM_HOSTNAME:-agent-dev-node01}-paseo`. Set a unique `CUSTOM_HOSTNAME` in `.env` on each workstation and recreate `paseo-server` (`up -d --force-recreate paseo-server`) before enrolling so Hub daemon slugs do not collide.
+2. **Enroll the running daemon (headless, shell-history-safe):** Use `docker compose exec` against the running `paseo-server` container (unlike offline `run --rm --no-deps --entrypoint paseo ... --version`, Hub enrollment targets the live daemon and authenticates automatically via `${PASEO_HOME}/local-credential` across all three password tiers). Pass `PASEO_HUB_API_KEY` ephemerally without inline `=value` so it is never saved in shell history or root `.env`:
+   ```bash
+   # Read the organization API key silently and pass only the variable name into exec
+   read -rs -p "PASEO_HUB_API_KEY: " PASEO_HUB_API_KEY && echo
+   export PASEO_HUB_API_KEY
+
+   # Rootful Docker
+   docker compose --profile paseo exec -e PASEO_HUB_API_KEY paseo-server \
+     paseo hub connect https://hub.example.com
+
+   # Rootless Docker
+   docker compose -f docker-compose.rootless.yml --profile paseo exec -e PASEO_HUB_API_KEY paseo-server \
+     paseo hub connect https://hub.example.com
+
+   unset PASEO_HUB_API_KEY
+   ```
+   The daemon exchanges the API key for a single-use enrollment token and persists only its own revocable relationship credential under `./data/state/paseo/hub-relationship.json` (surviving container recreation).
+3. **Grant remote execution permission, verify, and disconnect:** `paseo hub connect` registers daemon identity only (`hub.execute` defaults to `no`). Grant execution authority before Hub webhooks or schedules can launch agents (or pass `--permission hub.execute` directly to `connect`):
+   ```bash
+   # Prefix `-f docker-compose.rootless.yml` on Rootless Docker for every command below
+   docker compose --profile paseo exec paseo-server paseo hub permissions grant hub.execute
+   docker compose --profile paseo exec paseo-server paseo hub status
+
+   # Revoke execution permission or disconnect later
+   docker compose --profile paseo exec paseo-server paseo hub permissions revoke hub.execute
+   docker compose --profile paseo exec paseo-server paseo hub disconnect   # add --force if Hub is unreachable
+   ```
+
+> **Security & Operations Notes:**
+> - **Secret isolation:** Never place `PASEO_HUB_API_KEY` in shared root `.env` (`&common-runtime` injects root `.env` into `agent`, `multica-edge`, `orca-server`, and `paseo-server`).
+> - **Rootless unattended Claude runs:** Set `IS_SANDBOX=1` in `.env` under `docker-compose.rootless.yml` so Hub-triggered Claude Code runs are not blocked by Claude's UID 0 restriction.
+> - **Self-hosting upstream Hub:** Do not expose upstream [`getpaseo/hub`](https://github.com/getpaseo/hub)'s sample `compose.yml` directly to the internet with its default `POSTGRES_PASSWORD=paseo`, bare port `3000` binding, or open user registration; terminate HTTPS behind a reverse proxy, isolate PostgreSQL on an internal network, set strong credentials, and restrict registration.
 
 ### 7. Using `moli` Headless Browser
 
@@ -536,7 +580,7 @@ Triggered automatically on every `push` to `main`, `pull_request`, manual `workf
 - Internal Distroless `moli`: UID `65532`/`nonroot`, no `/bin/sh`, read-only rootfs with `/tmp` tmpfs, `/json/version` (`172.28.0.10:9222`), `/status`, and `moli fetch` rendering of a local HTTP fixture on `agent_net` (no external site dependency).
 - `multica-edge`: one-shot `docker compose run --entrypoint multica` CLI invocation, shared `./data/state/ssh` mount, presence of the `auth status` subcommand, unauthenticated startup printing login guidance (without `docker-compose.rootless.yml`) with a non-zero exit, and an informational scan of the `multica` binary for Claude permission flags.
 - `orca-server`: `orca-ide --version`, shared `./data/state/ssh` mount, and live startup/pairing output.
-- `paseo-server` & local `paseo-relay`: one-shot `paseo --version`, `PASEO_HOME=/home/agent/.paseo`, `PASEO_CLI=/home/agent/.local/bin/paseo` wrapper execution without global `node` in `PATH`, private Node `PATH` isolation, shared `./data/state/ssh` mount, fail-closed refusal on whitespace-only / >72-byte `PASEO_PASSWORD` or unwritable `PASEO_HOME`, recovery from a stale PID-1 `paseo.pid` stamped with the host `boot_id`, `/api/health`, Web UI HTML, auto-generated `0600` `.generated-password` (never logged in plaintext), `/api/status` `401` vs `200` Bearer auth across all 3 precedence tiers (`PASEO_PASSWORD` > `/run/secrets/paseo_password` > `.generated-password`), `PASEO_RELAY_ENABLED=false` default, official `paseo-relay` runtime hardening (non-root UID `10001`, read-only rootfs, `/tmp` `tmpfs`, `HOME=/tmp`, `RELEASE_TMP=/tmp`, `RELEASE_DISTRIBUTION=none` / `:nonode@nohost`, no `epmd` port `4369`, `/health` & `/ready` & `/metrics`), strict `paseo_relay_net` isolation (cannot reach `172.28.0.10:9222`, unresolvable from `agent`), and a live `paseo-server` → `paseo-relay` WebSocket handshake (`paseo_relay_active_websockets >= 1`).
+- `paseo-server` & local `paseo-relay`: one-shot `paseo --version`, offline `paseo hub --help` (exit `0` with `login`, `init`, `connect`, `status`, `disconnect`, `permissions`, `logout`), `PASEO_HOME=/home/agent/.paseo`, `PASEO_CLI=/home/agent/.local/bin/paseo` wrapper execution without global `node` in `PATH`, private Node `PATH` isolation, shared `./data/state/ssh` mount, fail-closed refusal on whitespace-only / >72-byte `PASEO_PASSWORD` or unwritable `PASEO_HOME`, recovery from a stale PID-1 `paseo.pid` stamped with the host `boot_id`, `/api/health`, Web UI HTML, auto-generated `0600` `.generated-password` (never logged in plaintext), `/api/status` `401` vs `200` Bearer auth across all 3 precedence tiers (`PASEO_PASSWORD` > `/run/secrets/paseo_password` > `.generated-password`), local-daemon `exec ... paseo hub status` (`not_connected` via `local-credential` under both `.generated-password` and `/run/secrets/paseo_password`; live enrollment against an external Paseo Hub is not exercised in CI), `PASEO_RELAY_ENABLED=false` default, official `paseo-relay` runtime hardening (non-root UID `10001`, read-only rootfs, `/tmp` `tmpfs`, `HOME=/tmp`, `RELEASE_TMP=/tmp`, `RELEASE_DISTRIBUTION=none` / `:nonode@nohost`, no `epmd` port `4369`, `/health` & `/ready` & `/metrics`), strict `paseo_relay_net` isolation (cannot reach `172.28.0.10:9222`, unresolvable from `agent`), and a live `paseo-server` → `paseo-relay` WebSocket handshake (`paseo_relay_active_websockets >= 1`).
 - Standalone `moli`: `examples/moli-standalone/` dedicated `moli_net` + cross-network client access (Distroless checks as above).
 - Public `moli-public`: `examples/moli-public/` behind a live `lucaslorentz/caddy-docker-proxy` instance verifying read-only rootfs, strict `caddy_ext`-only network isolation, HTTP `401` (missing/wrong Bearer or Query token), `403` (`Origin` header with a valid token), `200` (valid Bearer & Query tokens), and WebSocket upgrades through Caddy (`101` with `?token=`, `403` with `Origin`, `401` without token).
 - Public `paseo-relay-public`: `examples/paseo-relay/` behind the same live `caddy-docker-proxy` verifying strict `caddy_ext`-only network isolation, `/metrics` blocked with `403`, `/health` & `/ready` returning `200`, WebSocket `/ws` upgrade returning `101` even with a browser `Origin` header, and Caddy stripping `x-paseo-rerouted` / `x-reroute-target`.
@@ -549,7 +593,7 @@ Triggered automatically on every `push` to `main`, `pull_request`, manual `workf
 - Native `/root` writeability & bidirectional ownership: `HOME=/root`, `/etc/passwd` matches `:/root:/usr/bin/zsh`, `/home/agent` is a symlink to `/root`, `/root` and `/root/.local/bin` are owned by `0:0` and writable under `cap_drop: [ALL]` (creating and executing custom tools under `/root/.local/bin` and writing under `/root/.local/share` & `/root/.config`), container ↔ host edit/`git`/delete, `/root/.ssh` persistence across recreate with host-user ownership, automatic permission tightening and silent `:ro` mount handling, `GIT_AUTHOR_*`/`GIT_COMMITTER_*` commits and misconfiguration warnings, `zsh` startup without `ZSH_DISABLE_COMPFIX` or warnings, all 5 Coding Agent CLIs, and Distroless `moli` fetch.
 - `AGENT_MEMORY=4G` / `AGENT_CPUS=2.0` enforced (`memory.max` / `cpu.max` inside the container).
 - Claude Code in `agent`, `multica-edge`, and `paseo-server`: `DISABLE_AUTOUPDATER` not forced, root restriction active by default, lifted with `IS_SANDBOX=1`, and the entrypoint `NOTICE`.
-- Image ownership (`0:0` under `/root`, `/usr/local`, `/opt`) across all 4 `:rootless` images (`agent`, `multica-edge`, `orca-server`, `paseo-server`), `multica-edge` (`:rootless`, owned by `0:0` outside `/home/agent`, sharing `./data/state/ssh`) passing the `uid_map` guard and printing login guidance that includes `-f docker-compose.rootless.yml`, `orca-server` (`ORCA_USER_DATA_PATH=/root/.config/orca`, sharing `./data/state/ssh`) starting with host-owned state files, `paseo-server` (`PASEO_HOME=/root/.paseo`, `PASEO_CLI=/root/.local/bin/paseo`, sharing `./data/state/ssh`, host-owned `.generated-password` and state files), `paseo-relay` (reused via `extends`, UID `10001`, read-only rootfs), and a live `paseo-server` ↔ `paseo-relay` WebSocket handshake over `paseo_relay_net` under Rootless Docker.
+- Image ownership (`0:0` under `/root`, `/usr/local`, `/opt`) across all 4 `:rootless` images (`agent`, `multica-edge`, `orca-server`, `paseo-server`), `multica-edge` (`:rootless`, owned by `0:0` outside `/home/agent`, sharing `./data/state/ssh`) passing the `uid_map` guard and printing login guidance that includes `-f docker-compose.rootless.yml`, `orca-server` (`ORCA_USER_DATA_PATH=/root/.config/orca`, sharing `./data/state/ssh`) starting with host-owned state files, `paseo-server` (`PASEO_HOME=/root/.paseo`, `PASEO_CLI=/root/.local/bin/paseo`, offline `paseo hub --help`, local-daemon `exec ... paseo hub status` reporting `not_connected` via `local-credential` without external Hub calls, sharing `./data/state/ssh`, host-owned `.generated-password` and state files), `paseo-relay` (reused via `extends`, UID `10001`, read-only rootfs), and a live `paseo-server` ↔ `paseo-relay` WebSocket handshake over `paseo_relay_net` under Rootless Docker.
 
 ### 2. Automated & Manual Multi-Arch Builds (`.github/workflows/build-images.yml`)
 
@@ -585,3 +629,4 @@ Before publishing multi-architecture (`linux/amd64`, `linux/arm64`) images to GH
 - **Keep Internal Ports Private:** Never publish the internal `moli` port (`9222`) to the host; expose `orca-server` and `paseo-server` only over Tailscale, WireGuard, a trusted LAN, or an SSH tunnel (for public remote access to Paseo, use the isolated `examples/paseo-relay/` DMZ stack).
 - **Minimal Host Mounts:** By default, mount only the dedicated `./data/workspace` and `./data/state/*` (including isolated `./data/state/ssh`) directories. Avoid bind-mounting your host `$HOME` or personal `~/.ssh` unless you deliberately accept exposing host keys to in-container agents via an opt-in override.
 - **Commit Early and Often:** Coding Agents have read/write access to `/workspace` and shell execution privileges; keep active work tracked in Git.
+- **Scope Service-Specific Credentials:** Never place organization-scoped tokens (such as `PASEO_HUB_API_KEY`) in the shared root `.env` file, which is injected into all four agent services via `&common-runtime`; pass one-time enrollment keys ephemerally via `exec -e <VAR>` (without inline values) or scope persistent secrets to a single service override.
